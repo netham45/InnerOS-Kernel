@@ -43,6 +43,7 @@
 #include <linux/sizes.h>
 #include <linux/swap.h>
 #include <linux/virtio_config.h>
+#include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <asm/virtgpu_export.h>
 
@@ -457,8 +458,7 @@ static int vgtt_charge(enum vgtt_class cls, u64 bytes, struct vgtt_owner *owner)
 		left = (long)(deadline - jiffies);
 		if ((!helps && !told) || left <= 0)
 			return -ENOMEM;
-		if (!helps)			/* others were promised the last of it: look again soon, swapping goes on */
-			left = min(left, (long)HZ / 10);
+		left = min(left, (long)HZ / 10);	/* look again soon: what comes back wakes this, but swapping goes on too, and that may be enough first */
 		if (wait_event_killable_timeout(vgtt.free_wq, READ_ONCE(vgtt.freed_pages) != seq, left) < 0)
 			return -EINTR;
 	}
@@ -810,6 +810,96 @@ static void vgtt_blk_add(struct virtio_gpu_gtt *g, unsigned long pfn, unsigned l
 }
 
 /*
+ * Making room for one block takes 5 to 25 ms of a CPU while a game loads with more threads than there are CPUs, and the thread that asked for a large buffer did it for one
+ * block after the other: 200 to 350 ms.  Workers take blocks off it, as many as are free: at most one for every two CPUs, for all buffers together.
+ */
+#define VGTT_CREW	4
+
+struct vgtt_crew {
+	struct vgtt_clock clock;
+	enum vgtt_class cls;
+	spinlock_t lock;
+	struct list_head pages;		/* cleared blocks by page->lru */
+	unsigned int todo;		/* blocks nobody has begun */
+	struct vgtt_worker {
+		struct work_struct work;
+		struct vgtt_crew *crew;
+	} worker[VGTT_CREW];
+};
+
+static atomic_t vgtt_workers;
+
+/* One of the blocks still to do.  False: none is left. */
+static bool vgtt_crew_one(struct vgtt_crew *c)
+{
+	struct page *page;
+
+	spin_lock(&c->lock);
+	if (!c->todo) {
+		spin_unlock(&c->lock);
+		return false;
+	}
+	c->todo--;
+	spin_unlock(&c->lock);
+	page = vgtt_block_get(c->cls, true, &c->clock);
+	spin_lock(&c->lock);
+	if (page)
+		list_add_tail(&page->lru, &c->pages);
+	else
+		c->todo = 0;
+	spin_unlock(&c->lock);
+	return page;
+}
+
+static void vgtt_crew_work(struct work_struct *work)
+{
+	struct vgtt_crew *c = container_of(work, struct vgtt_worker, work)->crew;
+
+	while (vgtt_crew_one(c))
+		cond_resched();
+	atomic_dec(&vgtt_workers);
+}
+
+/* All whole blocks @g still needs, or as many as there are. */
+static void vgtt_alloc_together(struct virtio_gpu_gtt *g, const struct vgtt_clock *clock)
+{
+	struct vgtt_crew c = { .clock = *clock, .cls = g->cls, .todo = (g->bytes - g->filled) / VGTT_BLOCK };
+	const int most = max(num_online_cpus() / 2, 1U);
+	struct page *page, *next;
+	unsigned int n = 0;
+
+	spin_lock_init(&c.lock);
+	INIT_LIST_HEAD(&c.pages);
+	do {
+		while (n < VGTT_CREW && READ_ONCE(c.todo) > n + 1 && atomic_add_unless(&vgtt_workers, 1, most)) {
+			c.worker[n].crew = &c;
+			INIT_WORK_ONSTACK(&c.worker[n].work, vgtt_crew_work);
+			queue_work(system_unbound_wq, &c.worker[n++].work);
+		}
+	} while (vgtt_crew_one(&c));
+	if (fatal_signal_pending(current))
+		WRITE_ONCE(c.clock.start, jiffies - VGTT_BLOCK_DEADLINE);	/* the workers stop, too */
+	while (n--) {
+		if (cancel_work_sync(&c.worker[n].work))
+			atomic_dec(&vgtt_workers);
+		destroy_work_on_stack(&c.worker[n].work);
+	}
+	list_for_each_entry_safe(page, next, &c.pages, lru) {
+		list_del(&page->lru);
+		vgtt_blk_add(g, page_to_pfn(page), VGTT_BLOCK_PAGES, VGTT_WHOLE, NULL);
+	}
+}
+
+/* Does a block of @cls take no work? */
+static bool vgtt_block_ready(enum vgtt_class cls)
+{
+	struct zone *zone = vgtt_zone(ZONE_MOVABLE);
+
+	return READ_ONCE(vgtt.nready[VGTT_SPARE]) || (cls != VGTT_POOL && READ_ONCE(vgtt.nready[cls == VGTT_GAME ? 1 : 0])) ||
+	       (populated_zone(zone) && zone_watermark_ok(zone, VGTT_BLOCK_ORDER, low_wmark_pages(zone), ZONE_MOVABLE, 0));
+}
+
+/*
  * Whole 2 MiB blocks, then the tail from shared blocks as its binary digits, largest first, from where @g stands: a failure keeps what was found.  A size that
  * is a multiple of a power of two up to 2 MiB comes in runs aligned to it.
  */
@@ -824,6 +914,12 @@ static int vgtt_alloc_scattered(struct virtio_gpu_gtt *g)
 
 		if (fatal_signal_pending(current))
 			return -EINTR;
+		if (g->bytes - g->filled >= 2 * VGTT_BLOCK && vgtt_clock_patient(&clock) && !vgtt_block_ready(g->cls)) {
+			vgtt_alloc_together(g, &clock);
+			if (g->bytes - g->filled < VGTT_BLOCK)
+				break;
+			return fatal_signal_pending(current) ? -EINTR : -ENOMEM;
+		}
 		page = vgtt_block_get(g->cls, true, &clock);
 		if (!page)
 			return -ENOMEM;

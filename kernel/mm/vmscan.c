@@ -1153,6 +1153,17 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 }
 
 /*
+ * LKL: how many folios are unmapped and written together.  Each batch takes a flush, which interrupts every CPU the program runs on and queues behind its other threads'
+ * flushes: for a GPU buffer, where eight threads of a game reclaim its own memory at once, that took as long as compressing the pages.
+ */
+#define LKL_EXACT_BATCH	128UL
+
+static unsigned long reclaim_batch(const struct scan_control *sc)
+{
+	return sc->exact ? LKL_EXACT_BATCH : SWAP_CLUSTER_MAX;
+}
+
+/*
  * shrink_folio_list() returns the number of reclaimed pages
  */
 static unsigned int shrink_folio_list(struct list_head *folio_list,
@@ -1188,7 +1199,7 @@ retry:
 			cond_resched();
 
 		/* no more than a batch waits locked, and never for the CPU: a program may want one of them back */
-		write_unmapped = nr_unmapped && (write_unmapped || nr_unmapped >= SWAP_CLUSTER_MAX || list_empty(folio_list));
+		write_unmapped = nr_unmapped && (write_unmapped || nr_unmapped >= reclaim_batch(sc) || list_empty(folio_list));
 		if (write_unmapped) {
 			folio = lru_to_folio(&unmapped_folios);
 			list_del(&folio->lru);
@@ -5884,7 +5895,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 		for_each_evictable_lru(lru) {
 			if (nr[lru]) {
-				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
+				nr_to_scan = min(nr[lru], reclaim_batch(sc));
 				nr[lru] -= nr_to_scan;
 
 				nr_reclaimed += shrink_list(lru, nr_to_scan,
@@ -7581,9 +7592,14 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
  * twice goes first, as long as a sixteenth of the lists has enough of it; only then are programs' pages swapped out.  What was read twice, or thrown out and soon read
  * back (workingset_refault made it active), is not made inactive for that: a small cache would lose what is in use to save pages nobody touches.  Pages on their way to
  * the disk count, and are waited for: do_try_to_free_pages would swap out more and more until the first of them are written.
+ *
+ * Swapping begins with the share of the lists that was enough the last time, and tries a smaller one when that was enough at once: from DEF_PRIORITY on, every block walked
+ * all groups five or six times and took a few pages from each, with a flush for every few.
  */
 unsigned long lkl_reclaim_pages(unsigned long nr)
 {
+	static int enough = DEF_PRIORITY;	/* hints */
+	static unsigned long no_cache = INITIAL_JIFFIES;
 	struct scan_control sc = {
 		.nr_to_reclaim = nr,
 		.gfp_mask = GFP_HIGHUSER_MOVABLE,
@@ -7597,16 +7613,26 @@ unsigned long lkl_reclaim_pages(unsigned long nr)
 	long before = 0, written = 0;
 
 	set_task_reclaim_state(current, &sc.reclaim_state);
-	for (; sc.priority >= DEF_PRIORITY - 8 && sc.nr_reclaimed < nr; sc.priority--)
-		shrink_node(pgdat, &sc);
+	if (!time_before(jiffies, READ_ONCE(no_cache))) {
+		for (; sc.priority >= DEF_PRIORITY - 8 && sc.nr_reclaimed < nr; sc.priority--)
+			shrink_node(pgdat, &sc);
+		if (sc.nr_reclaimed < nr / 4)		/* nine walks of all groups for next to nothing: not again for every block */
+			WRITE_ONCE(no_cache, jiffies + HZ / 20);
+	}
 	if (sc.nr_reclaimed < nr) {
 		sc.may_writepage = sc.may_unmap = sc.may_swap = 1;
 		sc.inactive_only = 0;
+		const int first = READ_ONCE(enough);
+
 		before = node_page_state(pgdat, NR_WRITEBACK);
-		for (sc.priority = DEF_PRIORITY; sc.priority >= 0 && sc.nr_reclaimed + written < nr; sc.priority--) {
+		for (sc.priority = first; sc.priority >= 0; sc.priority--) {
 			shrink_node(pgdat, &sc);
 			written = max(node_page_state(pgdat, NR_WRITEBACK) - before, 0L);
+			if (sc.nr_reclaimed + written >= nr)
+				break;
 		}
+		/* a 128th of the lists at most: where little is cold a larger share looks at hundreds of thousands of pages that stay */
+		WRITE_ONCE(enough, sc.priority == first ? min(first + 1, DEF_PRIORITY) : max(sc.priority, DEF_PRIORITY - 5));
 	}
 	set_task_reclaim_state(current, NULL);
 	memalloc_noreclaim_restore(flags);
