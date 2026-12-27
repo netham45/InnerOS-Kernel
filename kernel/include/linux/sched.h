@@ -1017,6 +1017,10 @@ struct task_struct {
 #ifdef CONFIG_PREEMPT_RT
 	struct netdev_xmit		net_xmit;
 #endif
+#ifdef CONFIG_MIGRATION
+	/* InnerOS: when its last big read of a file returned (mm/read_early.c) */
+	u64				big_read_end;
+#endif
 	unsigned long			atomic_flags; /* Flags requiring atomic access. */
 
 	struct restart_block		restart_block;

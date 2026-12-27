@@ -4,7 +4,7 @@
  *
  *  - the block cache: 64 KiB blocks of the part files, hashed, least recently used.  Sub-block reads are served from it (one host read of the whole block, which costs what
  *    4 KiB costs), a second read of a block that is being read waits for the first, partial writes assemble in it, and no payload is copied under its lock.
- *  - the gate: every host call of the disk takes a ticket first.  At most BLKC_READ_BLOCKS 64 KiB blocks of reads are in flight (read-backs, error probes and the blocks
+ *  - the gate: every host call of the disk takes a ticket first.  At most BLKC_READ_BLOCKS (BLKC_BULK_BLOCKS) 64 KiB blocks of reads are in flight (read-backs, error probes and the blocks
  *    Sony reads ahead included), at most BLKC_WRITE_BLOCKS blocks of writes and fsyncs, and at most one call that loads a block map Sony does not hold.  A call still
  *    running after BLKC_AGE_NS gives its share back (at most BLKC_SLOW_CALLS of them at once), so a few stuck calls never stop the rest.  innerhostfs has a gate of its
  *    own (lkl_blk_gate.h).
@@ -235,6 +235,8 @@ blkc_cache_fini(struct blkc_cache *k)
 
 /* The budgets are per gate. */
 #define BLKC_READ_BLOCKS 24u            /* eight reads of up to three blocks each: as many as a disk's workers have in the host (BLK_READ_MISS_MAX) */
+#define BLKC_BULK_BLOCKS 56u            /* the same for a disk with files: eight reads of 256 KiB, what Sony reads ahead of them included */
+#define BLKC_POOL_BLOCKS 40u            /* room kept in Sony's pool before a call, or for what the gate has under way if that is more */
 #define BLKC_AHEAD_BLOCKS 3u            /* BFS starts 2-4 more block reads behind a read that crosses a block or continues the file's last one, O_DIRECT or not */
 #define BLKC_BUSY_BLOCKS 3u             /* this many blocks of reads under way keep the disk busy: from here on what Sony reads ahead for nothing costs other reads */
 #define BLKC_CALL_BLOCKS 8u             /* the most one host read call asks for */
@@ -331,18 +333,19 @@ blkc_map_loaded(struct file_part *p, u32 win)
     p->win[0] = win;
 }
 
-/* Too few free pages above the host's reserve for a full budget of this gate and what the others have in flight: a new call would sleep in Sony's vm_wait until far more
- * are free. */
+/* Too few free pages above the host's reserve for one more call of this gate and what all have in flight: a new call would sleep in Sony's vm_wait until far more are
+ * free. */
 static int
 blkc_pool_short(const struct blkc_gate *g)
 {
     unsigned int v[4];
+    const u32 own = g->blocks + g->wblocks, next = own + BLKC_CALL_BLOCKS + BLKC_AHEAD_BLOCKS;
     u32 others;
 
     if (!lkl_target_host_d0(v))
         return 0;
-    others = __atomic_load_n(&blkc_charged, __ATOMIC_SEQ_CST) - g->blocks - g->wblocks;
-    return v[0] + v[1] <= v[2] + BLKC_BLOCK_PAGES * (BLKC_READ_BLOCKS + BLKC_WRITE_BLOCKS + others);
+    others = __atomic_load_n(&blkc_charged, __ATOMIC_SEQ_CST) - own;
+    return v[0] + v[1] <= v[2] + BLKC_BLOCK_PAGES * ((next > BLKC_POOL_BLOCKS ? next : BLKC_POOL_BLOCKS) + others);
 }
 
 /* Once Sony's list of files with block maps is full, a map load drops the maps of the file used longest ago: with the volume's one map buffer in hand it waits for that
@@ -401,7 +404,7 @@ blkc_grant(struct blkc_gate *g, u32 **wake, u32 max)
 {
     const u64 now = lkl_mw_now();
     struct blkc_ticket **pp, *t, *head = NULL;
-    u32 n = 0, rlimit = BLKC_READ_BLOCKS, wlimit = BLKC_WRITE_BLOCKS;
+    u32 n = 0, rlimit = g->rlimit, wlimit = BLKC_WRITE_BLOCKS;
 
     for (t = g->run; t != NULL; t = t->next)
         if (!t->aged && g->slow < BLKC_SLOW_CALLS && now - t->t0 >= BLKC_AGE_NS) {
@@ -539,8 +542,8 @@ blkc_read_begin(struct blkc_ticket *t, struct blkc_gate *g, struct file_part *p,
         p->ra_on = (u8)(seq || blocks > 1);
         p->ra_next = (off / DEV_BLK_BFS_BLOCK_BYTES + blocks) * DEV_BLK_BFS_BLOCK_BYTES;
     }
-    if (t->cost > BLKC_READ_BLOCKS)
-        t->cost = BLKC_READ_BLOCKS;
+    if (t->cost > g->rlimit)
+        t->cost = g->rlimit;
     t->t0 = lkl_mw_now();
     blkc_queue(&g->rq, t);
     blkc_wait_grant(t);
@@ -683,12 +686,13 @@ blkc_boost(struct blkc_gate *g, const struct file_part *p, u64 block, int urgent
 
 /* `g` is zeroed. */
 static int
-blkc_gate_init(struct blkc_gate *g)
+blkc_gate_init(struct blkc_gate *g, u32 rlimit)
 {
     void *lock = lkl_host_hlock_alloc();
 
     if (lock == NULL)
         return -1;
+    g->rlimit = rlimit;
     g->bfs = dev_ki->bfs_fbc_sync != NULL;
 #if LKL_CORE_TEST
     g->bfs |= lkl_core_user_option("blk_bfs", 0) != 0;    /* the disk model has them too */
@@ -712,7 +716,7 @@ blkc_disk_get(void)
     if (blkc_disks == 0) {
         dev_memset(&blkc_hostfs.gate, 0, sizeof(blkc_hostfs.gate));     /* nothing a killed core left counts */
         blkc_charged = blkc_map_turn = 0;
-        if (blkc_gate_init(&blkc_hostfs.gate) != 0)
+        if (blkc_gate_init(&blkc_hostfs.gate, BLKC_READ_BLOCKS) != 0)
             return -1;
         file_bfs_map_limit(1);
     }
