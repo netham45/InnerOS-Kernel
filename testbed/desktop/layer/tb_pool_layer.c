@@ -165,7 +165,7 @@ typedef pthread_mutex_t simple_mtx_t;
 #define simple_mtx_lock pthread_mutex_lock
 #define simple_mtx_unlock pthread_mutex_unlock
 #define OS_TIMEOUT_INFINITE UINT64_MAX
-struct radv_ps5_memory { void *cpu; uint64_t bytes; };
+struct radv_ps5_memory { void *cpu; uint64_t bytes; bool window_replay; };
 struct radv_ps5_bo {
     struct radv_ps5_memory memory;
     void *ws;
@@ -291,6 +291,9 @@ static void radv_ps5_memory_free(struct radv_ps5_memory *memory)
 /* Sparse buffers are not made through this layer. */
 static bool radv_ps5_vrange_release(struct radv_ps5_memory *memory) { (void)memory; abort(); }
 static void radv_ps5_device_lost_mark(void *ws) { (void)ws; abort(); }
+/* Nor imports at a second address in the 32-bit window (descriptor heaps): lavapipe has no 32-bit pointers, so the owner's pointer is the only one. */
+static inline void *radv_ps5_memory_owner_pointer(const struct radv_ps5_memory *memory) { return memory->cpu; }
+static inline void radv_ps5_memory_release_window(const struct radv_ps5_memory *memory) { (void)memory; abort(); }
 
 EXPORT void ps5wl_radv_reap_retired(void);
 #include "radv_retire.inc"
