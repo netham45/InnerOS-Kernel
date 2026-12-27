@@ -1402,10 +1402,13 @@ static bool vgtt_display(struct virtio_gpu_device *vgdev, u32 *w, u32 *h)
 	return *w && *h;
 }
 
-/* An image of a Vulkan program's window: the program shares it with the compositor.  Whole 2 MiB or more: cursors and the like are not meant. */
+/*
+ * An image of a Vulkan program's window: the program shares it with the compositor.  A small window counts too (cursors and the like do not): games start in one, and once
+ * they have filled memory no place for their fullscreen images is left (virtio_gpu_contig_window).
+ */
 static bool vgtt_window_blob(const struct virtio_gpu_object_params *p)
 {
-	return p->blob_id && (p->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE) && p->size >= SZ_2M;
+	return p->blob_id && (p->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE) && p->size >= SZ_256K;
 }
 
 /* Such an image in the display's tiles and size, which the host rounds to whole 2 MiB: a fullscreen window's. */

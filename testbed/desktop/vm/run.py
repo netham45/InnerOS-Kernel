@@ -388,17 +388,19 @@ def controller():
 
 # ---- windows, game, desktop --------------------------------------------------------------------------------------------------
 # In the guest, as root: whole screen buffers in one piece, [in the areas set aside at boot, in the places of games].  Their pages are the only ones in use that are
-# neither cache, nor a program's, nor part of a compound page (virtgpu_contig.c).
-PIECES = '''import re, sys
+# neither cache, nor a program's, nor part of a compound page (virtgpu_contig.c): OTHER are the bits that say so (include/uapi/linux/kernel-page-flags.h).
+PIECES = '''import array, re, sys
+OTHER = sum(1 << bit for bit in (5, 7, 10, 12, 14, 15, 16, 20, 26, 32))
 size = int(sys.argv[1])
 zone = re.split(r"zone +Movable", open("/proc/zoneinfo").read())[1]
 start, pages = int(re.search(r"start_pfn: +(\\d+)", zone)[1]), int(re.search(r"spanned +(\\d+)", zone)[1])
 start, end = -(-start // 512) * 512, start + pages
-flags, count = open("/proc/kpageflags", "rb", 0), open("/proc/kpagecount", "rb", 0)
+flags = open("/proc/kpageflags", "rb", 0)
 found, run, at = [0, 0], 0, start
 while at + 512 <= end:
-    flags.seek(at * 8); count.seek(at * 8)
-    whole = flags.read(4096) == bytes(4096) and count.read(8) != bytes(8)
+    flags.seek(at * 8)
+    pages = array.array("Q", flags.read(4096))
+    whole = len(pages) == 512 and not any(p & OTHER for p in pages)
     at += 512
     run = run + 1 if whole else 0
     if run * 512 == size:
