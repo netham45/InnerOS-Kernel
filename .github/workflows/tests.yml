@@ -242,7 +242,12 @@ jobs:
         run: core/dev/test/run.sh -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 
   vm:
+    name: vm (${{ matrix.profile }})
     if: contains(inputs.jobs, 'vm')
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [profiled, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -272,14 +277,15 @@ jobs:
       - name: Run the test bed
         env:
           SCENARIO: ${{ inputs.scenario }}
+          PROFILE: ${{ matrix.profile }}
         run: |
           mv frontend "$RUNNER_TEMP/frontend"
-          args=()
+          args=(--profile "$PROFILE")
           for name in $SCENARIO; do args+=(--scenario "$name"); done
           KVM_KMOD_KEY="$HOME/.ssh/tb" TB_INPUTS="$RUNNER_TEMP/tb-inputs" TB_FRONTEND="$RUNNER_TEMP/frontend" python3 testbed/run.py new "${args[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: testbed
+          name: testbed-${{ matrix.profile }}
           path: testbed/artifacts/new/
           if-no-files-found: ignore

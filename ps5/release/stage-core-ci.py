@@ -69,6 +69,7 @@ def stage(build, output):
     write_json(output / 'core.manifest.json', {
         'repo': os.environ['GITHUB_REPOSITORY'],
         'commit': provenance['source']['git_head'],
+        'profile': 'release' if '-DLKL_PROFILING=0' in provenance['core_cflags'].split() else 'profiled',
         'features': ['disk_stripe_v1', 'disk_stripe_v2'],   # v2: stripe sets may have the part count of the 2 GiB layout (lkl_boot_stripe_parts_ok)
         'files': [{'name': path.name, 'size': path.stat().st_size} for path in (blob, seal, archive)],
         'build_inputs': {

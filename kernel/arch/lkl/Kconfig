@@ -19,7 +19,7 @@ config LKL
 	select GENERIC_STRNCPY_FROM_USER
 	select GENERIC_STRNLEN_USER
 	select HAVE_ARCH_KASAN
-	select TRACING
+	select TRACING if FTRACE
 	select HAVE_ARCH_SECCOMP_FILTER
 	select HAVE_ARCH_TRACEHOOK
 	select MMU_NOTIFIER
@@ -103,6 +103,15 @@ config LKL_VMALLOC_WINDOW_MB
 	  window (core LKL_TARGET_VMALLOC_RESERVE; the blob packer checks the pair).
 	  FreeBSD reserves 4 GiB; the PS5 reserves 576 MiB because every 2 MiB of
 	  new kernel KVA costs a page-table page from the OS-wide pool.
+
+config LKL_PROFILING
+	bool "Stage timing of every syscall entry"
+	default y
+	help
+	  Several clock reads per syscall of a guest thread, summed per syscall
+	  number and CPU (asm/sysprof.h, lkl_cpu_acct_steps_commit()), and the log
+	  of the longest CPU lease holds.  n in the release build profile
+	  (docs/BUILD_PROFILES.md).
 
 config LKL_EXT_USER_STATS
 	bool "Projection and shmem counters under /proc (PS5 console sampler)"

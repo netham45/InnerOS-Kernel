@@ -8,6 +8,7 @@
  * fault) sends the thread to exit1(SIGKILL) (plan 5 item 4).
  */
 #include "vec_internal.h"
+#include "lkl_target.h"
 #include "ext_user_if.h"
 #include "vec_fast.h"
 #include "vec_trace.h"
@@ -73,6 +74,7 @@ static u32 perf_enabled;
 static struct lkl_vec_sysstats sysst;           /* per-syscall timing (lkl_vec.h) */
 
 /* ---- the per-thread wait recorder (vec_wrec.h; printed by core/entry/wrec.c from the wake watchdog) ----------------------------------- */
+#if LKL_PROFILING
 static struct lkl_wrec_table wrec_tab;
 
 lkl_u32
@@ -126,6 +128,7 @@ lkl_vec_wrec_clear(void)
     for (i = 0; i < sizeof(wrec_tab) / sizeof(lkl_u64); i++)
         d[i] = 0;
 }
+#endif
 static struct vec_perf_counters perf;
 static u64 fault_perf[4];      /* native fault entries (VC_PFAULT/VC_FAULT): calls, PRE, EXT, POST cycle sums */
 
@@ -531,10 +534,12 @@ lkl_vec_ktask_unregister(struct lkl_ktask *kt)
         (void)__atomic_compare_exchange_n(&tid_table[(u32)id % TID_SLOTS].id, &id, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         slot->id = 0;
     }
+#if LKL_PROFILING
     if (slot != NULL && slot->wrec != 0) {
         wrec_release(&wrec_tab, slot->wrec - 1u, (u64)(unsigned long)kt);       /* the thread's wait record is free for the next one */
         slot->wrec = 0;
     }
+#endif
     if (slot != NULL) {
         __atomic_store_n(&slot->tid, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&slot->kt, KT_TOMB, __ATOMIC_RELEASE);
@@ -1292,6 +1297,7 @@ lkl_vec_ia32_migration(const struct lkl_ktask *kt)
 
 static int vec_handle_run(void *td, struct lkl_ktask *kt, struct vec_call *c);
 
+#if LKL_PROFILING
 /* The thread's wait record (vec_wrec.h): the slot its ktask cached, or the one it takes now (the coldest of the probed ones when none is free). */
 static struct lkl_wrec *
 wrec_of(void *td, struct lkl_ktask *kt)
@@ -1324,8 +1330,8 @@ wrec_of(void *td, struct lkl_ktask *kt)
 
 /* Every entry into Linux (syscall, fault, trap, resume) is bracketed by two TSC reads: the duration is noted under the thread's record, with the call's number and first two arguments
  * (the futex address and op, the ioctl fd and request, the fault address).  The slow path only: the fast tables answer without Linux and never block. */
-int
-vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
+static int
+vec_handle_recorded(void *td, struct lkl_ktask *kt, struct vec_call *c)
 {
     struct lkl_wrec *w = wrec_of(td, kt);
     u32 kind = LKL_WREC_K_OTHER, nr = (u32)c->kind;
@@ -1360,13 +1366,26 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
         wrec_end(&wrec_tab, w, kind, nr, a0, a1, t0, t1);
         if (kind == LKL_WREC_K_SYSCALL && (wrec_nr_is_futex(nr) || wrec_nr_is_futex_waitv(nr)))
             wrec_futex(w, nr, a1, nr >= LKL_WREC_NR_IA32 ? (lkl_s64)(lkl_s32)c->regs.rax : (lkl_s64)c->regs.rax, t1 > t0 ? t1 - t0 : 0);
-        if (r == 0) {                       /* back to user mode with the task still bound (an exit has freed its handle) */
+        if (r == 0)                         /* back to user mode with the task still bound (an exit has freed its handle) */
             wrec_place_leave(w, lkl_external_task_vcpu(kt->handle), kt->pri_yield, t1);
-            kt->pri_yield = 0;
-        }
     }
+    return r;
+}
+#else
+#define vec_handle_recorded vec_handle_run
+#endif
+
+int
+vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
+{
+    const u64 nr = c->regs.orig_rax;
+    const int yields = c->kind == VC_SYSCALL && (nr & LKL_NR_IA32_TAG ? (nr & 0x3ffu) == LKL_IA32_NR_SCHED_YIELD : (u32)nr == LKL_NR_SCHED_YIELD);
+    const int r = vec_handle_recorded(td, kt, c);
+
+    if (r == 0)
+        kt->pri_yield = 0;
     /* The guest's sched_yield: Linux has had its say (the guest's own run queue), and the lease and its lend are gone; the host CPU is the other half of the yield. */
-    if (r == 0 && kind == LKL_WREC_K_SYSCALL && (nr == LKL_NR_SCHED_YIELD || nr == LKL_WREC_NR_IA32 + LKL_IA32_NR_SCHED_YIELD) && lkl_host_pri_hook != NULL)
+    if (r == 0 && yields && lkl_host_pri_hook != NULL)
         (void)lkl_host_pri_hook(td, LKL_PRI_ROLE_YIELD);
     return r;
 }

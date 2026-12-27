@@ -1346,6 +1346,7 @@ int lkl_external_task_sclat_get(struct lkl_external_task *handle, u64 *out)
 	return 1;
 }
 
+#ifdef CONFIG_LKL_PROFILING
 u64 *lkl_external_task_acct_steps_slot(struct lkl_external_task *handle)
 {
 	if (!handle || handle->magic != LKL_EXT_MAGIC)
@@ -1359,6 +1360,7 @@ struct lkl_sysprof_pending *lkl_external_task_sysprof_slot(struct lkl_external_t
 		return NULL;
 	return &handle->sysprof;
 }
+#endif
 
 /*
  * TSC stamps of the last fused syscall or fault/resume entry made through

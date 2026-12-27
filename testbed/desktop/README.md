@@ -17,6 +17,10 @@ repo's HEAD. Uncommitted changes are not in it. The launcher isn't tested: its c
 - At the end it writes `testbed/artifacts/desktop/release-check-LABEL.json`, or the file `--result` names.
 - Only once, on a kvmhost that has no Bazzite disk yet: `testbed/desktop/check.py image` (about 35 minutes).
 
+A release has two launchers of the same commits, with and without profiling ([docs/BUILD_PROFILES.md](../../docs/BUILD_PROFILES.md)). The check runs on the
+profiled one. `--profile release` runs it on the other: the core, its Linux kernel and the frontend built without profiling. Its result says so (`profile`) and
+opens the publish lock just as well. Run it, too, after a change to what a profile leaves out.
+
 Only the parts a change touches (no release result, exit status 2):
 
     testbed/desktop/check.py --only windows                         # relaunch, steam, windows, game, desktop, devices, close, poweroff

@@ -484,6 +484,7 @@ void lkl_cpu_acct_steps_commit(u64 *step, u64 release)
  * Always-on per-syscall stage profile (asm/sysprof.h).  One table per lease token, written by the token's holder with plain adds (the hold's own commit runs just before it);
  * lkl_sysprof_snapshot sums the tables lock-free, a snapshot may span one hold being added.
  */
+#ifdef CONFIG_LKL_PROFILING
 /* One table per possible CPU in guest memory (lkl_cpu_acct_alloc_logs()): 1.7 MiB for 16, which in the core image's .bss would be the host kernel's memory. */
 static struct lkl_sysprof_row (*sysprof_rows)[LKL_SYSPROF_ROWS];
 
@@ -519,6 +520,7 @@ int lkl_sysprof_snapshot(struct lkl_sysprof *out)
 			lkl_sysprof_sum(&out->row[i], &sysprof_rows[cpu][i]);
 	return 0;
 }
+#endif
 
 /*
  * The large accounting tables (the per-hold slice logs, 4 MiB for 16 CPUs, and
@@ -528,6 +530,7 @@ int lkl_sysprof_snapshot(struct lkl_sysprof *out)
  */
 void __init lkl_cpu_acct_alloc_logs(void)
 {
+#ifdef CONFIG_LKL_PROFILING
 	unsigned int cpu;
 
 	for_each_possible_cpu(cpu)
@@ -537,6 +540,7 @@ void __init lkl_cpu_acct_alloc_logs(void)
 			SMP_CACHE_BYTES);
 	sysprof_rows = memblock_alloc(array_size(nr_cpu_ids, sizeof(*sysprof_rows)),
 				      SMP_CACHE_BYTES);
+#endif
 }
 
 
@@ -806,6 +810,7 @@ int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out)
 	return 0;
 }
 
+#ifdef CONFIG_LKL_PROFILING
 /* Always-on per-syscall stage profile (asm/sysprof.h): the single token's table, plain adds under the lease. */
 static struct lkl_sysprof_row sysprof_rows_up[LKL_SYSPROF_ROWS];
 
@@ -840,6 +845,7 @@ int lkl_sysprof_snapshot(struct lkl_sysprof *out)
 		lkl_sysprof_sum(&out->row[i], &sysprof_rows_up[i]);
 	return 0;
 }
+#endif
 
 /*
  * Called by the lease owner right after an entry point takes the lease:

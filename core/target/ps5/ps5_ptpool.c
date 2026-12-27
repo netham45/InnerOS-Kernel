@@ -179,6 +179,7 @@ void ps5_ptpool_stats_get(struct ps5_ptpool_stats *out)
     ptpool_totals(out);
 }
 
+#if LKL_PROFILING
 extern void lkl_mm_stats(struct lkl_mm_stats *out) __attribute__((weak));        /* absent in the staged bring-up image (no projector linked): the mm counters then read 0 */
 static void memset_zero_stats(struct lkl_mm_stats *m)
 {
@@ -281,6 +282,7 @@ void lkl_target_stats_line(void)
     if (lkl_mm_vplock_line != 0)
         lkl_mm_vplock_line();
 }
+#endif /* LKL_PROFILING */
 
 /* ---- the private PT reserve (ps5_ptpool.h) --------------------------------------------------------------------------------------------------------------- */
 

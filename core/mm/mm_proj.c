@@ -152,7 +152,7 @@ vpl_note(unsigned cls, int blocked, lkl_u64 cycles)
 static void
 vp_lock(struct lkl_vmproj *vp, unsigned cls)
 {
-    if (LKL_TARGET_STATS_PERIOD_NS == 0) {
+    if (!LKL_TARGET_PROF_MM) {
         OPS->mutex_lock(vp->lock);
         return;
     }
@@ -584,7 +584,7 @@ op_slot(lkl_u32 kind)
 static void
 batch_end(struct target_batch *tb, const struct lkl_mm_projection *ops, lkl_u32 count)
 {
-    if (LKL_TARGET_STATS_PERIOD_NS != 0 && count != 0 && ops != NULL) {
+    if (LKL_TARGET_PROF_MM && count != 0 && ops != NULL) {
         const lkl_u64 t0 = op_tsc();
         const unsigned kind = op_slot(ops[count - 1].kind);
         const unsigned slot = lkl_mm_counter_slot();
@@ -617,7 +617,7 @@ mm_project(void *opaque, const struct lkl_mm_projection *ops, lkl_u32 count)
         err = -E_INVAL;
     } else {
         for (i = 0; i < count && err == 0; i++) {
-            if (LKL_TARGET_STATS_PERIOD_NS != 0) {
+            if (LKL_TARGET_PROF_MM) {
                 const lkl_u64 t0 = op_tsc();
 
                 err = one_op(vp, &tb, &ops[i]);
@@ -654,7 +654,7 @@ mm_project_checked(void *opaque, const struct lkl_mm_projection *ops,
         err = -E_NODEV;
     else {
         for (i = 0; i < count && !err; i++) {
-            if (LKL_TARGET_STATS_PERIOD_NS != 0) {
+            if (LKL_TARGET_PROF_MM) {
                 const lkl_u64 t0 = op_tsc();
 
                 err = one_op(vp, &tb, &ops[i]);

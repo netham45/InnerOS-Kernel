@@ -2,6 +2,7 @@
 """The release check: one short run of the user's Bazzite desktop on the whole stack, on kvmhost. One command, one result, about 10 minutes.
 
     testbed/desktop/check.py --frontend REV --core REV --usbipd REV --launcher REV
+    testbed/desktop/check.py --profile release ...                   # the same on the build without profiling (docs/BUILD_PROFILES.md)
     testbed/desktop/check.py --only windows ...                      # only the parts a change touches; that gives no release result
     testbed/desktop/check.py image                                   # once: installs Bazzite on kvmhost, about 35 minutes
     testbed/desktop/check.py judge testbed/artifacts/desktop/RUN      # judges saved evidence again
@@ -44,6 +45,7 @@ HOST = 'kvmhost'
 STORE = '/root/dgate'                       # on kvmhost: the installed Bazzite disk, the FreeBSD base, built pieces
 TB = '/home/builder/tb'                     # in the VM
 SLOT = int(os.environ.get('TB_SLOT') or 2)  # kvm-kmod.py's VM slot
+PROFILE = 'profiled'                        # --profile: the build profile of the core, its kernel and the frontend
 BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS = 4, 4096, 8192, 4
 GUEST_CPUS, VM_CPUS = 6, 8                  # two more for what the console's GPU does: without them the guest's own stand still for up to 0.1 s, and 10 are more than kvmhost has free
 GUEST_MIB, HOST_MIB = int(os.environ.get('TB_GUEST_MIB') or 10240), 736     # the guest's memory as on the console, GPU memory included; the host's own GPU memory
@@ -167,7 +169,7 @@ def core_blob(rev, name, options):
     stage_sources(ROOT, rev, src)
     kvm(f"cd {src} && {CORE_EDIT} && printf '\\nCORE_CFLAGS += {options}\\n' >> core/build/core.mk && git init -q && git add -A && "
         f"git -c user.name=testbed -c user.email=testbed@localhost commit -q -m '{rev}'")
-    r = kvm(f'cd {src} && {OTHER_LIMIT} nice make core-blob PRIVATE=dgate LKL_CORE_TEST=1 CORE_SMP=1 CORE_USBIP=1 CORE_JOBS={BUILD_CPUS} '
+    r = kvm(f'cd {src} && {OTHER_LIMIT} nice make core-blob PRIVATE=dgate LKL_CORE_TEST=1 CORE_SMP=1 CORE_USBIP=1 CORE_JOBS={BUILD_CPUS} INNEROS_PROFILE={PROFILE} '
             f'CORE_LKL_SOURCE=/root/testbed/src/lkl.git > {STORE}/{name}.log 2>&1; echo EXIT=$?; tail -20 {STORE}/{name}.log', timeout=3000)
     if 'EXIT=0' not in r.stdout:
         raise Broken(f'the core did not build:\n{r.stdout[-3000:]}')
@@ -193,13 +195,14 @@ def prepare(core_rev, frontend_rev, usbipd_rev):
         raise Broken('there is no Bazzite disk on kvmhost yet: run `testbed/desktop/check.py image` once')
     # named after what goes into them, so a commit that changes only tests, docs or this check builds nothing
     entries = lambda repo, rev, *paths: [line for line in git(repo, 'ls-tree', rev, *paths).splitlines() if line.split('\t')[1].split('/')[-1] not in NOT_BUILT]
-    core = f'core-{digest(*entries(ROOT, core_rev), options, CORE_EDIT, 'usbip')}'
+    profile = () if PROFILE == 'profiled' else (PROFILE,)
+    core = f'core-{digest(*entries(ROOT, core_rev), options, CORE_EDIT, 'usbip', *profile)}'
     mesa = 'mesa-' + digest(*(git(FRONTEND, 'rev-parse', f'{frontend_rev}:{p}') for p in ('deps/mesa/patches', 'deps/versions.lock.json')),
                             (HERE.parent / 'vm/mesa.sh').read_text(), (HERE / 'vm/pieces.sh').read_text(), (HERE / 'layer/radv_retire.py').read_text(),
                             *(p.read_text() for p in sorted((HERE.parent / 'vm/mesa-patches').glob('*.patch'))))
     # the frontend is linked to that Mesa by its path, and compiled with the core's headers
     frontend = 'frontend-' + digest(*entries(FRONTEND, frontend_rev, 'deps', 'common/', 'env', 'gpu-server/', 'compositor/'),
-                                    git(ROOT, 'rev-parse', f'{core_rev}:core/include'), bed_id(), mesa)
+                                    git(ROOT, 'rev-parse', f'{core_rev}:core/include'), bed_id(), mesa, *profile)
     usbipd = f'usbipd-{usbipd_rev[:12]}'
     pieces = (core, mesa, frontend, usbipd)
     if all(map(have, pieces)):
@@ -261,7 +264,7 @@ def build(core, mesa, frontend, frontend_rev, missing):
         kvm(f"rsync -a --delete --exclude=/.git/ --exclude=/build/dgate/src/ -e {shlex.quote(HOST_TO_VM)} {STORE}/src/{core}/ "
             f'root@127.0.0.1:{TB}/src/{core}/ && rm -rf {STORE}/src/{core}', timeout=1200)
         piece('core', core)
-    for kind, name, argv in (('mesa', mesa, ()), ('frontend', frontend, (mesa, core))):
+    for kind, name, argv in (('mesa', mesa, ()), ('frontend', frontend, (mesa, core, PROFILE))):
         if name in missing:
             log(f'building {kind} {name} in the VM')
             stage_sources(FRONTEND, frontend_rev, f'{STORE}/src/{name}', ('gpu-server', 'deps', 'common', 'env', 'compositor'))
@@ -626,7 +629,7 @@ def write_result(path, a, checks, evidence, broken):
     said = {name: 'none' if name not in checks else 'pass' if checks[name]['passed'] else 'fail' for name in RULES}
     result = 'fail' if 'fail' in said.values() else 'none' if 'none' in said.values() else 'pass'
     Path(path).write_text(json.dumps({
-        'format': 1, 'kernel': a.core, 'frontend': a.frontend, 'usbipd': a.usbipd, 'launcher': a.launcher, 'date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'result': result,
+        'format': 1, 'profile': PROFILE, 'kernel': a.core, 'frontend': a.frontend, 'usbipd': a.usbipd, 'launcher': a.launcher, 'date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'result': result,
         'checks': said, 'seen': {name: str(c['seen']) for name, c in checks.items()} | ({'broken': broken} if broken else {}), 'evidence': [str(e) for e in evidence],
     }, indent=1) + '\n')
     print(f'\n{"NO RESULT" if result == "none" else result.upper()}: ' + (', '.join(f'{n} {v}' for n, v in said.items() if v != 'pass') or 'every rule') +
@@ -642,6 +645,7 @@ def main():
         p.add_argument(f'--{repo}', default='HEAD', help=f'commit or tag of {what}')
     p.add_argument('--only', action='append', choices=(*PARTS, 'session'), help='only this part, can be given more than once: no release result. '
                    'session: windows and desktop, with Steam')
+    p.add_argument('--profile', choices=('profiled', 'release'), default='profiled', help='the build profile to check')
     p.add_argument('--result', help='where release-check.json goes (default: beside the evidence)')
     p.add_argument('--display', default='3840x2160')
     p.add_argument('--small', default='1920x1080')
@@ -649,13 +653,15 @@ def main():
     p.add_argument('--label', default='')
     p.add_argument('--keep', action='store_true', help='leave the VM running')
     a = p.parse_args()
+    global PROFILE
+    PROFILE = a.profile
     try:
         if a.action == 'judge':
             return show(judge(a.path), a.path)
         if a.action == 'image':
             make_image()
             return 0
-        a.label = a.label or re.sub(r'[^A-Za-z0-9.-]+', '-', a.frontend)
+        a.label = a.label or re.sub(r'[^A-Za-z0-9.-]+', '-', a.frontend) + ('' if PROFILE == 'profiled' else f'-{PROFILE}')
         for name, repo in (('frontend', FRONTEND), ('core', ROOT), ('usbipd', USBIPD), ('launcher', LAUNCHER)):
             setattr(a, name, git(repo, 'rev-parse', getattr(a, name) + '^{commit}'))
         only = set(a.only or PARTS)

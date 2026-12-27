@@ -47,6 +47,12 @@
 #ifndef LKL_TARGET_H
 #define LKL_TARGET_H
 
+/* The build profile (make INNEROS_PROFILE=profiled|release, docs/BUILD_PROFILES.md).  0 = release: no recorder, trace, timer or counter that only a log line or a profiler reads.
+ * What a freeze or a panic leaves behind (the trail, the wake watchdog, the panic record) does not depend on it. */
+#ifndef LKL_PROFILING
+#define LKL_PROFILING 1
+#endif
+
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
 #ifndef __ASSEMBLER__
 #include "ps5_fw.h"
@@ -86,7 +92,7 @@
 #define LKL_TARGET_G0_PROBE 0
 #endif
 #define LKL_TARGET_GPU_ZC_PRESENT 0                 /* PS5 zero-copy presentation (docs/PS5_ZERO_COPY_PRESENT.md): the guest's scanout stays a GPU image of the server and the presenter composes it; no readback, no row copy.  0 until the compositor implements it */
-#define LKL_TARGET_STATS_PERIOD_NS 15000000000ull    /* a counters-only `ps5: stats` ring line every 15 s from the guest's tick programming (host_timer.c; the m3ay slowness analysis had no time series) */
+#define LKL_TARGET_STATS_PERIOD_NS 15000000000ull    /* a counters-only `ps5: stats` ring line every 15 s from the guest's tick programming (host_timer.c; the m3ay slowness analysis had no time series); without LKL_PROFILING only its clock, which the trail's freeze detector reads */
 /* -DLKL_GPU_TIMELINE=1 (default off, PS5 only): per-frame scanout timeline ring lines for 300-frame windows (core/target/ps5/ps5_gtl.c, docs/PS5_FIRST_CORE_RUN.md) */
 #ifndef LKL_GPU_TIMELINE
 #define LKL_GPU_TIMELINE 0
@@ -197,33 +203,33 @@
 #define LKL_TARGET_GUEST_POINTER 1                 /* the Wayland presenter owns the whole output and the guest owns the input devices (its libinput interprets the touchpad), so the host pointer never learns where the guest's cursor is: MOVE_CURSOR positions are forwarded to the compositor (zwlr_virtual_pointer_v1 motion_absolute, dev_gpu_wl.c) and the guest position rules.  0 = a windowed presenter: the host pointer drives the guest and MOVE_CURSOR is dropped */
 #endif
 #if !(defined(LKL_TARGET_PS5) && LKL_TARGET_PS5)
-/* What the release recipe (ps5/release/core.env PS5_EXTRA_CFLAGS) adds to the console's blob.  The PS5 build takes these from the recipe only. */
+/* What the release recipe (ps5/release/core.env PS5_EXTRA_CFLAGS) adds to the console's blob, for the same build profile.  The PS5 build takes these from the recipe only. */
 #ifndef LKL_GPU_ZC_PRESENT
 #define LKL_GPU_ZC_PRESENT 1          /* needs a server that exports its scanout image and a presenter that composes it: our compositor with gpud inside (testbed/desktop); a bed without them sets 0 */
 #endif
 #ifndef LKL_GPU_BLOB_TRACE
-#define LKL_GPU_BLOB_TRACE 1
+#define LKL_GPU_BLOB_TRACE LKL_PROFILING
 #endif
 #ifndef LKL_GPU_REGION_STATS
-#define LKL_GPU_REGION_STATS 1
+#define LKL_GPU_REGION_STATS LKL_PROFILING
 #endif
 #ifndef LKL_GPU_SLOW_JOB
-#define LKL_GPU_SLOW_JOB 1
+#define LKL_GPU_SLOW_JOB LKL_PROFILING
 #endif
 #ifndef LKL_TARGET_GPU_CTX_TRACE
-#define LKL_TARGET_GPU_CTX_TRACE 1
+#define LKL_TARGET_GPU_CTX_TRACE LKL_PROFILING
 #endif
 #ifndef LKL_GPU_RES_TRACE
-#define LKL_GPU_RES_TRACE 1
+#define LKL_GPU_RES_TRACE LKL_PROFILING
 #endif
 #ifndef LKL_GPU_FENCE_TRACE
 #define LKL_GPU_FENCE_TRACE LKL_TARGET_GPU_CTX_TRACE
 #endif
 #ifndef LKL_GPU_PIPE
-#define LKL_GPU_PIPE 1
+#define LKL_GPU_PIPE LKL_PROFILING
 #endif
 #ifndef LKL_PROC_STEPS
-#define LKL_PROC_STEPS 1
+#define LKL_PROC_STEPS LKL_PROFILING
 #endif
 #endif
 
@@ -258,10 +264,11 @@
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
 #define LKL_PROF_GROUPS 0
 #else
-#define LKL_PROF_GROUPS 15          /* the release recipe's 63 without the sampler (16) and stack (32) groups, which read Sony's thread structures */
+#define LKL_PROF_GROUPS (15 * LKL_PROFILING)          /* the release recipe's 63 without the sampler (16) and stack (32) groups, which read Sony's thread structures */
 #endif
 #endif
 #define LKL_TARGET_PROF_KERNEL  ((LKL_PROF_GROUPS & 1) != 0)
+#define LKL_TARGET_PROF_MM (LKL_PROFILING * (LKL_TARGET_STATS_PERIOD_NS != 0))      /* the projector's per-operation timers and lock-wait counters (core/mm/mm_proj.c), for the 15 s stats lines */
 /* Detailed lease/entry timing is opt-in via BOOT PERF or CORE_DIAG. */
 #ifndef LKL_PROF_DETAIL
 #define LKL_PROF_DETAIL 0

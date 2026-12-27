@@ -488,7 +488,7 @@ host_periodic_stats(u64 now)
     if (ps5_gpuhang_poll)
         ps5_gpuhang_poll();
 
-    if (now >= due && __atomic_compare_exchange_n(&stats_due, &due, now + LKL_TARGET_STATS_PERIOD_NS, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    if (now >= due && __atomic_compare_exchange_n(&stats_due, &due, now + LKL_TARGET_STATS_PERIOD_NS, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) && LKL_PROFILING)
         lkl_target_stats_line();
 }
 

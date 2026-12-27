@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FreeBSD slot VM: the PS5 build of the compositor with gpud inside it, as a FreeBSD program (pieces.sh frontend runs this).
 
-    compositor.py FRONTEND_TREE MESA_PREFIX LKL_HEADERS OUT
+    compositor.py FRONTEND_TREE MESA_PREFIX LKL_HEADERS OUT [profiled|release]
 
 The sources are the tree's own, compiled as for the console (PS5WL_PS5, PS5WL_SESSION, HOST3D as CI builds it): wlroots with its patch set,
 gpud with virglrenderer, the VideoOut backend, zero-copy and direct scanout, the renderer on Vulkan. testbed/desktop/bed/ supplies what the
@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 TREE, MESA, HEADERS, OUT = (Path(a).resolve() for a in sys.argv[1:5])
+PROFILING = int(sys.argv[5:6] != ['release'])       # the frontend's env/profile.sh; its capture and its heap census need the console in either profile
 BED = Path(__file__).resolve().parent.parent / 'bed'
 WORK = OUT / 'bed-build'
 PREFIX = WORK / 'prefix'
@@ -26,7 +27,8 @@ sys.path.insert(0, str(TREE / 'deps'))
 LEFT_OUT = {'src/session_ps5.c', 'src/session_ps5_sys.c', 'src/session_ps5_rammap.c', 'src/session_ps5_dumb.c', 'src/session_none.c', 'src/session_cmd.c',
             'src/kernel_copy_sync.c', 'src/fd_census.c', 'src/audio/audio.c', 'src/backend/ps5/alloc_site.c', 'src/backend/ps5/thread_register.c',
             'src/backend/ps5/fault.c', 'src/backend/ps5/power.c', 'src/backend/ps5/display_pipe.c', 'src/backend/ps5/mouse-stub.c',
-            'src/backend/ps5/mbus-stub.c', 'src/mmap_census.c', 'src/backend/ps5/keymap-gen.c', 'src/loop_errlog.c', '../common/ps5log/pf.c', '../common/ps5log/gasp.c', '../common/bigheap/ps5wl_heap_route.c'}
+            'src/backend/ps5/mbus-stub.c', 'src/mmap_census.c', 'src/backend/ps5/keymap-gen.c', 'src/loop_errlog.c', '../common/ps5log/pf.c', '../common/ps5log/gasp.c', '../common/bigheap/ps5wl_heap_route.c',
+            '../common/census/ps5wl_heap_account.c'}
 
 
 def run(argv, cwd=None, env=None, quiet=False):
@@ -90,7 +92,7 @@ needs_exe_wrapper = false
                'PS5WL_LOG_PORT=9530', 'PS5WL_RENDERER_DEFAULT="vulkan"', 'PS5WL_RADV_DEBUG=""', f'PS5WL_DATA_ROOT="{OUT}/data"', 'PS5WL_BUILD_VERSION="test-bed"',
                'PS5WL_BUILD_COMMIT=""', 'PS5WL_CORE_TAG="test-bed"', 'PS5WL_CORE_BLOB_SHA=""', 'PS5WL_MESA_CACHE_STATS=0', 'PS5WL_INPUT_CORRELATION=0',
                'PS5WL_ALLOC_CENSUS=0', 'PS5WL_PROCESS_ALLOC=0', 'PS5WL_LOG_VERBOSE=0', 'PS5WL_FLIP_TIMING=0', 'PS5WL_ZC_TRACE=0', 'PS5WL_DISPLAY_PIPE=0', 'PS5WL_LINEAR_PICTURES=1',
-               'PS5WL_PROFILE=0', 'PS5WL_DONATE_MIB=1024', 'PS5WL_DONATE_EXTENT_MIB=1024', 'PS5WL_BOOT_RESERVE_MIB=192', 'WLR_USE_UNSTABLE', '__BSD_VISIBLE=1']
+               'PS5WL_PROFILE=0', f'PS5WL_PROFILING={PROFILING}', 'PS5WL_DONATE_MIB=1024', 'PS5WL_DONATE_EXTENT_MIB=1024', 'PS5WL_BOOT_RESERVE_MIB=192', 'WLR_USE_UNSTABLE', '__BSD_VISIBLE=1']
     cc = ['cc', '-std=gnu11', '-O2', '-g', '-fPIC', '-w', *(f'-D{d}' for d in defines)]
 
     objects = WORK / 'o'
@@ -112,7 +114,8 @@ needs_exe_wrapper = false
     renderer = patched('virglrenderer', 'gpu-server/core/patches')
     meson('gpud', TREE / 'gpu-server', [f'-Dvkr_source={renderer}', f'-Ddata_root={OUT}/data', '-Dvirgl_gl=true', '-Db_ndebug=true',
                                        '-Dc_args=-DPS5WL_GPUD_HOST3D=1 -DPS5WL_GPUD_VTEST_TRACE=0 -DPS5WL_GPUD_SUBMIT_PC_PROFILE=0 -DPS5WL_GPUD_PHASE_HIST=0 '
-                                       '-DPS5WL_GPUD_DRAW_SECTIONS=0 -DPS5WL_GPUD_LOG_FWD=0 -DPS5WL_GPUD_CAPTURE_DEFAULT=0'], library='ps5wl-gpud')
+                                       '-DPS5WL_GPUD_DRAW_SECTIONS=0 -DPS5WL_GPUD_LOG_FWD=0 -DPS5WL_GPUD_CAPTURE_DEFAULT=0' +
+                                       ('' if PROFILING else ' -DPS5WL_PROFILING=0 -DPS5WL_GPUD_SLOW_REQUEST=0')], library='ps5wl-gpud')
 
     protocol = TREE / 'compositor/src/backend/ps5/ps5-zc-scanout.xml'
     for kind, name in (('server-header', 'ps5-zc-scanout-server-protocol.h'), ('private-code', 'ps5-zc-scanout-protocol.c')):

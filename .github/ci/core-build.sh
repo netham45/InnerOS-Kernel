@@ -8,7 +8,7 @@ source="$RUNNER_TEMP/lkl-upstream"
 cache="$HOME/.cache/lkl-core"
 ccache_dir="$HOME/.cache/inneros-ccache/kernel-ps5"
 mkdir -p "$cache" "$ccache_dir"
-extra=()
+extra=(--env "INNEROS_PROFILE=${INNEROS_PROFILE:-profiled}")
 [[ ${MM_DIAG:-0} != 1 ]] || extra+=(--env LKL_MM_DIAG=1)
 [[ ${CORE_DIAG:-0} != 1 ]] || extra+=(--env CORE_DIAG=1)
 [[ ${G0_PROBE:-0} != 1 ]] || extra+=(--env PS5_G0_PROBE=1)

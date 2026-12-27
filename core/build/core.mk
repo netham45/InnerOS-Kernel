@@ -9,6 +9,12 @@ PS5_EXTRA_CFLAGS ?=
 ifneq ($(filter $(LKL_TARGET),freebsd ps5),$(LKL_TARGET))
 $(error LKL_TARGET must be freebsd or ps5)
 endif
+# profiled: recorders, traces and counters compiled in. release: none of them, in the core or the guest kernel (docs/BUILD_PROFILES.md).
+INNEROS_PROFILE ?= profiled
+ifeq ($(filter $(INNEROS_PROFILE),profiled release),)
+$(error INNEROS_PROFILE must be profiled or release)
+endif
+PROFILING := $(filter profiled,$(INNEROS_PROFILE))
 CORE_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-$(CORE_VERSION)$(if $(filter 1,$(LKL_CORE_TEST)),-test),$(if $(filter 1,$(LKL_CORE_TEST)),build/core-test,build/core))$(if $(filter ps5,$(LKL_TARGET)),-ps5)$(if $(filter 1,$(CORE_SMP)),-smp)
 CORE_KERNEL_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-kernel-$(CORE_VERSION),build/core)$(if $(filter ps5,$(LKL_TARGET)),-ps5)$(if $(filter 1,$(CORE_THP)),-thp)$(if $(filter 1,$(CORE_SMP)),-smp)
 CORE_CONTAINER_IMAGE ?= localhost/lklfb-ps5-build:latest
@@ -41,8 +47,8 @@ CORE_DIAG ?= 0
 # The PS5 profiler requests and drains stack samples for each CPU;
 # keep FreeBSD's SMP polling path and unused diagnostic ABI unchanged.
 # What the release recipe's KCFLAGS adds to the console's kernel.
-CONSOLE_KCFLAGS = -DLKL_FAULT_SPLIT=1 -DLKL_FUTEX_WORD_PROBE=1
-CORE_KCFLAGS = $(KCFLAGS)$(if $(filter freebsd,$(LKL_TARGET)), $(CONSOLE_KCFLAGS))$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_SMP))), -DLKL_PS5_TOKEN_SAMPLER=1)$(if $(and $(filter 1,$(CORE_SMP)),$(filter 1,$(CORE_DIAG))), -DLKL_CURRENT_DIAG=1)
+CONSOLE_KCFLAGS = $(if $(PROFILING),-DLKL_FAULT_SPLIT=1 -DLKL_FUTEX_WORD_PROBE=1)
+CORE_KCFLAGS = $(KCFLAGS)$(if $(filter freebsd,$(LKL_TARGET)), $(CONSOLE_KCFLAGS))$(if $(and $(PROFILING),$(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_SMP))), -DLKL_PS5_TOKEN_SAMPLER=1)$(if $(and $(filter 1,$(CORE_SMP)),$(filter 1,$(CORE_DIAG))), -DLKL_CURRENT_DIAG=1)
 LKL_CORE_TEST ?= 0
 # Keep debug symbols and assertions in test/diagnostic builds only.
 CORE_DEBUG_CFLAGS = $(if $(filter 1,$(LKL_CORE_TEST) $(CORE_DIAG)),-g,-g0 -DNDEBUG)
@@ -54,6 +60,9 @@ CORE_CFLAGS = -O2 $(CORE_DEBUG_CFLAGS) -std=gnu11 -ffreestanding -fno-builtin \
 	-Ikernel/arch/lkl/include -I$(CORE_KERNEL_BUILD)/kernel -MMD -MP
 ifeq ($(CORE_DIAG),1)
 CORE_CFLAGS += -DLKL_PROF_DETAIL=1
+endif
+ifeq ($(PROFILING),)
+CORE_CFLAGS += -DLKL_PROFILING=0
 endif
 # Audit extends the in-image Linux/core callback table: both sides must agree.
 ifneq ($(findstring -DLKL_PROJ_AUDIT=1,$(CORE_KCFLAGS)),)
@@ -86,7 +95,7 @@ CORE_SOURCES += core/dev/dev_env.c core/dev/dev_errno.c core/dev/dev_iomem.c \
 CORE_SOURCES += core/entry/boot.c core/entry/module_meta.c core/entry/fault.c core/entry/test_k1.c core/entry/rootfs.c
 CORE_SOURCES += core/entry/shutdown.c core/entry/storage.c
 CORE_SOURCES += core/entry/lease.c core/entry/snap_kernel.c core/entry/guard.c
-CORE_SOURCES += core/entry/wakewd.c core/entry/trail.c core/entry/eptwatch.c core/entry/wrec.c
+CORE_SOURCES += core/entry/wakewd.c core/entry/trail.c core/entry/eptwatch.c $(if $(PROFILING),core/entry/wrec.c)
 CORE_SOURCES += core/host/host_stack.c core/host/host_obj.c
 CORE_SOURCES += core/vec/vec_regs.c core/vec/vec_syscall.c core/vec/vec_build.c \
 	core/vec/vec_dispatch.c core/vec/vec_trap.c core/vec/vec_sig.c core/vec/vec_fast.c core/vec/vec_trace.c core/vec/vec_segemu.c core/vec/vec_umip.c
@@ -115,10 +124,11 @@ CORE_SOURCES += core/target/ps5/ps5_epladder.c
 CORE_SOURCES += core/target/ps5/ps5_netprobe.c
 CORE_SOURCES += core/target/ps5/ps5_ft_stats.c
 CORE_SOURCES += core/target/ps5/ps5_mw_stats.c core/target/ps5/ps5_mem.c
-CORE_SOURCES += core/target/ps5/ps5_prof.c core/target/ps5/ps5_pri.c core/target/ps5/ps5_gtl.c core/target/ps5/ps5_ledger.c
+CORE_SOURCES += core/target/ps5/ps5_pri.c $(if $(PROFILING),core/target/ps5/ps5_prof.c core/target/ps5/ps5_gtl.c core/target/ps5/ps5_ledger.c)
 ifneq ($(findstring -DLKL_PF=1,$(PS5_EXTRA_CFLAGS)),)
-CORE_SOURCES += core/target/ps5/ps5_pf.c core/target/ps5/ps5_hostwait.c core/target/ps5/ps5_vitals.c core/target/ps5/ps5_vitals_fmt.c
+CORE_SOURCES += core/target/ps5/ps5_pf.c core/target/ps5/ps5_hostwait.c
 endif
+CORE_SOURCES += core/target/ps5/ps5_vitals.c core/target/ps5/ps5_vitals_fmt.c     # the panic record has a section of them (ps5_panicdump.c), so every profile does
 CORE_SOURCES += core/target/ps5_diag/ps5_panicdiag.c core/target/ps5_diag/ps5_gpuhang.c core/target/ps5_diag/ps5_panicdump.c
 CORE_SOURCES += core/target/ps5/ps5_ds4.c
 CORE_SOURCES += core/target/ps5/ps5_bthid.c core/target/ps5/ps5_hostbe.c core/target/ps5/ps5_hostview.c core/target/ps5/ps5_hostfs.c core/target/ps5/ps5_stage.c core/target/ps5/ps5_tables.c core/target/ps5/ps5_adapt.c core/target/ps5/ps5_ampr_diag.c
@@ -144,13 +154,13 @@ CORE_BUILDER = python3 core/build/build.py --build '$(CORE_BUILD)' \
 	--jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' --ld '$(CORE_LD)' \
 	--objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
 	--core-test '$(LKL_CORE_TEST)' --image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' --version='$(CORE_VERSION)' --lkl-target '$(LKL_TARGET)' --ps5-kernel '$(CORE_PS5_KERNEL)' --thp '$(CORE_THP)' --ps5-stages '$(PS5_CORE_STAGES)' --ps5-extra-cflags='$(PS5_EXTRA_CFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) --usbip '$(CORE_USBIP)' \
-	--smp '$(CORE_SMP)' --diag '$(CORE_DIAG)' \
+	--smp '$(CORE_SMP)' --diag '$(CORE_DIAG)' --profile '$(INNEROS_PROFILE)' \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 CORE_PRIVATE_BUILDER = python3 core/build/private.py --name '$(PRIVATE)' \
 	--source '$(CORE_LKL_SOURCE)' --jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' \
 	--ld '$(CORE_LD)' --objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
 	--image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' \
-	--smp '$(CORE_SMP)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) --usbip '$(CORE_USBIP)' \
+	--smp '$(CORE_SMP)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) --usbip '$(CORE_USBIP)' --profile '$(INNEROS_PROFILE)' \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 ifneq ($(strip $(PRIVATE)),)
 ifneq ($(strip $(CORE_VERSION)),)
@@ -200,7 +210,7 @@ $(CORE_OBJECTS): $(CORE_BUILD)/.flags
 core-kernel:
 	$(CORE_BUILDER) --target core-kernel-native
 
-core-kernel-args = --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_PS5_KERNEL)),--ps5-kernel) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) $(if $(filter 1,$(CORE_DIAG)),--diag) $(if $(filter 1,$(CORE_USBIP)),--usb) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
+core-kernel-args = --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_PS5_KERNEL)),--ps5-kernel) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) $(if $(filter 1,$(CORE_DIAG)),--diag) $(if $(filter 1,$(CORE_USBIP)),--usb) $(if $(PROFILING),,--release) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 
 .PHONY: core-kernel-identity
 core-kernel-identity:

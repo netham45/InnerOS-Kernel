@@ -152,7 +152,11 @@ struct lkl_cpu_acct_steps {
 	u64 count[2];
 	u64 cycles[2][LKL_CPU_ACCT_STEPS];
 };
+#ifdef CONFIG_LKL_PROFILING
 u64 *lkl_external_task_acct_steps_slot(struct lkl_external_task *task);
+#else	/* NULL: every stamp and what reads it is compiled out */
+static inline u64 *lkl_external_task_acct_steps_slot(struct lkl_external_task *task) { return NULL; }
+#endif
 /* Per-syscall recorder (lkl_cpu_prof_configure bit 3): 1 and out[0..7] of the task's last syscall (valid once), 0 otherwise.  out[0..5] = the step stamps; out[6] = the ns the task itself ran Linux code during the entry
  * (delta of its se.sum_exec_runtime: excludes every sleep, with or without the lease released; 0 = unknown); out[7] = 1 when the task is the microbenchmark thread (comm "sclat", which gets the per-stage histograms). */
 #define LKL_SCLAT_OUT 8
@@ -166,10 +170,16 @@ int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out);
 
 /* Always-on per-syscall stage profile (asm/sysprof.h).  lkl_sysprof_syscall_hold: the lease is held, before the commit consumes the stamps; returns 1 when the call was counted.
  * lkl_sysprof_syscall_released: after the lease release, the two stages only known then (kept in the handle for the task's next hold).  lkl_sysprof_snapshot: sums the tokens' tables. */
+#ifdef CONFIG_LKL_PROFILING
 struct lkl_sysprof_pending *lkl_external_task_sysprof_slot(struct lkl_external_task *task);
 int lkl_sysprof_syscall_hold(struct lkl_external_task *task, u64 nr, const u64 *step);
 void lkl_sysprof_syscall_released(struct lkl_external_task *task, u64 export_done, u64 release_begins, u64 returned);
 int lkl_sysprof_snapshot(struct lkl_sysprof *out);
+#else
+static inline struct lkl_sysprof_pending *lkl_external_task_sysprof_slot(struct lkl_external_task *task) { return NULL; }
+static inline int lkl_sysprof_syscall_hold(struct lkl_external_task *task, u64 nr, const u64 *step) { return 0; }
+static inline void lkl_sysprof_syscall_released(struct lkl_external_task *task, u64 export_done, u64 release_begins, u64 returned) { }
+#endif
 
 /*
  * switch_to_host_task() accounting (every caller; the lease is held):

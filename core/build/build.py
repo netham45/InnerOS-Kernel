@@ -42,6 +42,7 @@ def main():
     p.add_argument('--smp', choices=('0', '1'), default='0', help='SMP kernel and core (make CORE_SMP=1)')
     p.add_argument('--diag', choices=('0', '1'), default='0', help='PS5 hung-task diagnostics (make CORE_DIAG=1)')
     p.add_argument('--usbip', choices=('0', '1'), default='0', help='host USB devices over USB/IP (make CORE_USBIP=1)')
+    p.add_argument('--profile', choices=('profiled', 'release'), default='profiled', help='release: no recorders, traces or counters (make INNEROS_PROFILE)')
     p.add_argument('--cache', type=Path, default=Path.home() / '.cache/lkl-core/kernel-v1')
     p.add_argument('--cache-gb', default='12')
     args = p.parse_args()
@@ -72,7 +73,7 @@ def main():
                'CORE_CONTAINERS=' + ('1' if args.containers else '0'),
                'CORE_PS5_KERNEL=' + args.ps5_kernel,
                'CORE_THP=' + args.thp,
-               'CORE_SMP=' + args.smp, 'CORE_DIAG=' + args.diag, 'CORE_USBIP=' + args.usbip,
+               'CORE_SMP=' + args.smp, 'CORE_DIAG=' + args.diag, 'CORE_USBIP=' + args.usbip, 'INNEROS_PROFILE=' + args.profile,
                'LKL_TARGET=' + args.lkl_target, 'PS5_CORE_STAGES=' + args.ps5_stages,
                'CORE_CFLAGS_EXTRA=' + os.environ.get('CORE_CFLAGS_EXTRA', ''),
                'PS5_EXTRA_CFLAGS=' + args.ps5_extra_cflags]

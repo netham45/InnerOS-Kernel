@@ -49,6 +49,7 @@ KVM = '/root/testbed'
 VM_TB = '/home/builder/tb'
 SLOT = 1
 KTRACE_GPUD = ''   # '1': boot.sh traces gpud's system calls (--ktrace-gpud)
+PROFILE = 'profiled'    # --profile: the core's build profile
 MGMT_PORT = 2300 + SLOT * 10
 GUEST_PORT = MGMT_PORT + 2
 VM_MEM_MIB = int(os.environ.get('TB_VM_MEM_MIB') or 10240)     # smaller on a smaller machine (the CI job)
@@ -163,7 +164,7 @@ def build_blob(side, out):
         log(f'building the {side} core test blob on kvmhost')
         # The core takes the console's options (core/include/lkl_target.h) except two this bed cannot run: its gpud is the host build, which maps no guest
         # pages (RESOURCE_ATTACH_RUNS is compiled into the PS5 build only), and it has no presenter to export a scanout image to.
-        r = kvm(f"cd {tree} && CORE_CFLAGS_EXTRA='-DLKL_GPU_STAGING=1 -DLKL_GPU_ZC_PRESENT=0' make core-blob PRIVATE=tb-{side} LKL_CORE_TEST=1 CORE_SMP=1 CORE_JOBS=12 "
+        r = kvm(f"cd {tree} && CORE_CFLAGS_EXTRA='-DLKL_GPU_STAGING=1 -DLKL_GPU_ZC_PRESENT=0' make core-blob PRIVATE=tb-{side} LKL_CORE_TEST=1 CORE_SMP=1 CORE_JOBS=12 INNEROS_PROFILE={PROFILE} "
                 f'CORE_LKL_SOURCE={KVM}/src/lkl.git > {KVM}/{side}-blob-build.log 2>&1; echo EXIT=$?; grep -m 20 -E "error:|undefined reference|will not fit" {KVM}/{side}-blob-build.log; tail -5 {KVM}/{side}-blob-build.log',
                 timeout=3600)
         (out / 'blob-build.txt').write_text(r.stdout)
@@ -953,13 +954,15 @@ def main():
     p.add_argument('path', nargs='?', help='evaluate: the scenario evidence directory; vm/guest: the command')
     p.add_argument('--scenario', action='append', choices=(*SCENARIOS, 'calls'), help='default: all; calls: testbed/calls.py, on its own')
     p.add_argument('--skip-build', action='store_true', help='reuse the blob and the VM build already staged for this side')
+    p.add_argument('--profile', choices=('profiled', 'release'), default='profiled', help='the build profile of the core and its kernel (docs/BUILD_PROFILES.md)')
     p.add_argument('--ktrace-gpud', action='store_true', help="trace gpud's system calls; the run gets host/gpud-munmap.txt (unmaps and replies)")
     a = p.parse_args()
     if a.scenario == ['calls']:
         import calls
         return calls.main()
-    global KTRACE_GPUD
+    global KTRACE_GPUD, PROFILE
     KTRACE_GPUD = '1' if a.ktrace_gpud else ''
+    PROFILE = a.profile
     if a.side == 'evaluate':
         print(json.dumps(evaluate(a.path), indent=1))
         return 0

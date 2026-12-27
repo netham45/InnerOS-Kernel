@@ -3,7 +3,7 @@
 # of it goes to /home/builder/tb/NAME (check.py keeps those directories on kvmhost, so each version is built once).
 #   pieces.sh mesa NAME              Zink and lavapipe with the tree's own patches (testbed/vm/mesa.sh), and RADV's functions for the layer
 #   pieces.sh core NAME              loader module and lklctl for the blob in src/NAME/build/dgate
-#   pieces.sh frontend NAME MESA CORE   the compositor with gpud inside it, the Vulkan layer
+#   pieces.sh frontend NAME MESA CORE PROFILE   the compositor with gpud inside it, the Vulkan layer
 set -eu
 kind=$1 name=$2
 tb=/home/builder/tb
@@ -38,7 +38,7 @@ frontend)
     cc -O2 -g -Wall -Wextra -Werror -shared -fPIC -I/usr/local/include -I"$mesa/layer-src" -o "$out/layer/libtb_pool_layer.so" \
         "$tb/testbed/desktop/layer/tb_pool_layer.c" -L/usr/local/lib -Wl,--no-as-needed -lvulkan -lpthread
     sed "s|@LIBRARY@|$out/layer/libtb_pool_layer.so|" "$tb/testbed/desktop/layer/VK_LAYER_TESTBED_pool.json.in" > "$out/layer/VK_LAYER_TESTBED_pool.json"
-    python3 "$tb/testbed/desktop/vm/compositor.py" "$src" "$mesa/mesa/install" "$tb/$4/include" "$out"
+    python3 "$tb/testbed/desktop/vm/compositor.py" "$src" "$mesa/mesa/install" "$tb/$4/include" "$out" "${5:-profiled}"
     rm -rf "$out/bed-build"
     ;;
 *) echo "unknown piece $kind" >&2; exit 2 ;;

@@ -65,7 +65,7 @@ snap = (ROOT / 'core/target/ps5/ps5_vitals.c').read_text()
 for banned in ('mtx_lock', 'lki->', 'trylock', 'lkl_printf', 'ps5_ptpool_sample', 'host_mem'):
     assert banned not in snap, f'vitals snapshot must stay lock-free and silent: {banned}'
 
-# The hb thread writes the line into the PF ring on its own cadence, in the same loop as the heartbeat, and the build compiles both vitals files with ps5_pf.c.
+# The hb thread writes the line into the PF ring on its own cadence, in the same loop as the heartbeat; the panic record needs both vitals files in every build profile.
 pf = (ROOT / 'core/target/ps5/ps5_pf.c').read_text()
 assert 'static void\npf_vit_emit(uint64_t now)' in pf
 hb = pf[pf.index('static void\npf_hb(void'):]
@@ -76,5 +76,5 @@ vit_fn = pf[pf.index('static void\npf_vit_emit'):]
 vit_fn = vit_fn[:vit_fn.index('\n}\n')]
 assert 'lkl_host_pf_log_write(line, n)' in vit_fn and 'lkl_printf' not in vit_fn
 mk = (ROOT / 'core/build/core.mk').read_text()
-assert 'ps5_pf.c core/target/ps5/ps5_hostwait.c core/target/ps5/ps5_vitals.c core/target/ps5/ps5_vitals_fmt.c' in mk
+assert '\nCORE_SOURCES += core/target/ps5/ps5_vitals.c core/target/ps5/ps5_vitals_fmt.c' in mk
 print('ps5_vitals_host: passed')

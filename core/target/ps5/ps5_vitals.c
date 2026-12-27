@@ -1,10 +1,8 @@
-/* Core vital-sign snapshot for the pf heartbeat thread; see ps5_vitals.h.  Relaxed loads of existing counters only (the same accessors as the boot
+/* Core vital-sign snapshot for the pf heartbeat thread and the panic record (ps5_panicdump.c); see ps5_vitals.h.  Relaxed loads of existing counters only (the same accessors as the boot
  * ledger, ps5_ledger.c, and the periodic stats line, ps5_lease_stats.c). */
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include "lkl_target.h"
-
-#if LKL_TARGET_PF
 
 #include "lkl_dev.h"
 #include "lkl_net.h"
@@ -112,5 +110,3 @@ void ps5_vitals_snapshot(struct ps5_vitals *v)
     v->snd_tx = ss.tx_buffers;
     v->snd_io_err = ss.io_errors;
 }
-
-#endif

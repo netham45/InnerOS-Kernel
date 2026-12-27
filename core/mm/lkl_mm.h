@@ -114,7 +114,7 @@ struct lkl_mm_stats {
     lkl_u64 errors;                     /* ops rejected or failed */
     lkl_u64 map_shortage;               /* MAPs refused with -EAGAIN: the host had no page for pmap_enter (PMAP_ENTER_NOSLEEP) */
     lkl_u64 map_backoff_naps;           /* 5 ms naps faulting threads took outside the lease while the shortage window was open */
-    lkl_u64 op_n[3], op_tsc[3], op_max[3];   /* per-op timers (MAP, UNMAP, PROTECT; only where LKL_TARGET_STATS_PERIOD_NS != 0): calls, TSC cycles inside one_op, longest single op */
+    lkl_u64 op_n[3], op_tsc[3], op_max[3];   /* per-op timers (MAP, UNMAP, PROTECT; only where LKL_TARGET_PROF_MM): calls, TSC cycles inside one_op, longest single op */
 };
 void lkl_mm_stats(struct lkl_mm_stats *out);
 /* A thread about to enter Linux for a user page fault (no lease held): nap while a MAP was refused for lack of host memory a moment ago.  Returns the naps taken. */

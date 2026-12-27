@@ -18,13 +18,24 @@ env:
   G0_PROBE: ${{ github.ref_name == 'v0.1.30-g0probe' && '1' || '0' }}
   CORE_BUILD_NAME: ${{ github.ref_name == 'v0.1.30-g0probe' && 'g0-probe' || 'inneros-ci' }}
 
+# Every tag builds two profiles (docs/BUILD_PROFILES.md): profiled, and release without any profiling. In the published release the
+# files of the release profile have the same names with "release-" before them. The loader has nothing to leave out: both use it.
 jobs:
   core:
+    name: core (${{ matrix.profile }})
+    strategy:
+      matrix:
+        profile: [profiled, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       contents: read
       packages: write
+    env:
+      INNEROS_PROFILE: ${{ matrix.profile }}
+      # Cache families per profile: the registry keeps the newest entries of each, and a compiler seed holds one profile's objects.
+      KERNEL_KEY: ${{ matrix.profile == 'release' && 'kernel-lkl-release-v2-ubuntu24-' || 'kernel-lkl-v2-ubuntu24-' }}
+      SEED_KEY: ${{ matrix.profile == 'release' && 'cc-v2r-kernel-ps5-ubuntu24-' || 'cc-v2-kernel-ps5-ubuntu24-' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -67,7 +78,7 @@ jobs:
         with:
           mode: restore
           paths: ${{ steps.kernel.outputs.paths }}
-          key: kernel-lkl-v2-ubuntu24-${{ steps.kernel.outputs.key }}
+          key: ${{ env.KERNEL_KEY }}${{ steps.kernel.outputs.key }}
           cap: 450000000
       - name: Restore the PS5 compiler seed on an LKL miss
         if: steps.kernel-cache.outputs.hit != 'true'
@@ -75,7 +86,7 @@ jobs:
         with:
           mode: restore
           paths: '~/.cache/inneros-ccache/kernel-ps5'
-          key: cc-v2-kernel-ps5-ubuntu24-${{ steps.kernel.outputs.toolchain }}-
+          key: ${{ env.SEED_KEY }}${{ steps.kernel.outputs.toolchain }}-
           seed: 'true'
           cap: 1200000000
       - name: Build the release blob in the pinned image
@@ -103,23 +114,20 @@ jobs:
           LKLFB_PS5_SDK="$RUNNER_TEMP/pf14-sdk/$sdk_name" ps5/env/run make -C ps5/probes host-wide-stripe-probe
           cp build/ps5/probes/lklfb-host-wide-stripe-probe.elf "$RUNNER_TEMP/core-release/"
           (cd "$RUNNER_TEMP/core-release" && sha256sum lklfb-host-wide-stripe-probe.elf > lklfb-host-wide-stripe-probe.elf.sha256)
-      - name: Verify audited GPU and Wine source retains compiled futex probe and safe shutdown
-        run: |
-          jq -e '.build_inputs.kcflags | contains("-DLKL_FUTEX_WORD_PROBE=1")' \
-            "$RUNNER_TEMP/core-release/core.manifest.json" >/dev/null
-          grep -a -F -q lkl_futex_word_probe "$RUNNER_TEMP/core-release/lkl-core.elf"
+      - name: Verify that the blob is of its profile
+        run: python3 ps5/release/check-profile.py "$INNEROS_PROFILE" "$RUNNER_TEMP/core-release"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: inneros-core
+          name: ${{ matrix.profile == 'release' && 'inneros-core-release' || 'inneros-core' }}
           path: ${{ runner.temp }}/core-release/
           if-no-files-found: error
       - name: Materialize the pinned image archive
-        if: steps.image-cache.outputs.hit != 'true' && !startsWith(github.ref, 'refs/heads/ci/')
+        if: steps.image-cache.outputs.hit != 'true' && matrix.profile == 'profiled' && !startsWith(github.ref, 'refs/heads/ci/')
         run: |
           image=$(jq -r .image ps5/env/env.lock.json)
           podman save --format oci-archive --output "$IMAGE_ARCHIVE" "$image"
       - name: Save the validated build image
-        if: steps.image-cache.outputs.hit != 'true' && !startsWith(github.ref, 'refs/heads/ci/')
+        if: steps.image-cache.outputs.hit != 'true' && matrix.profile == 'profiled' && !startsWith(github.ref, 'refs/heads/ci/')
         uses: ./.github/actions/build-cache
         with:
           mode: save
@@ -132,7 +140,7 @@ jobs:
         with:
           mode: save
           paths: ${{ steps.kernel.outputs.paths }}
-          key: kernel-lkl-v2-ubuntu24-${{ steps.kernel.outputs.key }}
+          key: ${{ env.KERNEL_KEY }}${{ steps.kernel.outputs.key }}
           cap: 450000000
       - name: Save the PS5 compiler seed
         if: steps.kernel-cache.outputs.hit != 'true' && !startsWith(github.ref, 'refs/heads/ci/')
@@ -140,7 +148,7 @@ jobs:
         with:
           mode: save
           paths: '~/.cache/inneros-ccache/kernel-ps5'
-          key: cc-v2-kernel-ps5-ubuntu24-${{ steps.kernel.outputs.toolchain }}-
+          key: ${{ env.SEED_KEY }}${{ steps.kernel.outputs.toolchain }}-
           seed: 'true'
           cap: 1200000000
           stats: ${{ runner.temp }}/kernel-ps5-ccache.stats
@@ -164,6 +172,10 @@ jobs:
         with:
           name: inneros-core
           path: release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: inneros-core-release
+          path: release-profile
       - if: needs.loader.result == 'success'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -173,6 +185,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          for file in release-profile/*; do mv "$file" "release/release-${file##*/}"; done
           notes=()
           if [[ "$CORE_DIAG" == 1 ]]; then
             notes+=(--notes 'LKL_MM_DIAG=1 and CORE_DIAG=1 diagnostics build')

@@ -67,7 +67,7 @@ def missing_required(effective, required):
             if unset:
                 values[unset[1]] = 'n'
     return [name for name, value in required_values(required).items()
-            if values.get(name) != value]
+            if values.get(name, 'n') != value]      # an option that nothing offers is not in the file at all
 
 
 def upstream_config(source, pin):
@@ -170,6 +170,7 @@ def main():
     p.add_argument('--smp', action='store_true', help='append config/lkl-smp.fragment (make CORE_SMP=1)')
     p.add_argument('--diag', action='store_true', help='append PS5 hung-task diagnostic config (make CORE_DIAG=1)')
     p.add_argument('--usb', action='store_true', help='append config/lkl-usb.fragment: USB/IP vhci and class drivers (make CORE_USBIP=1)')
+    p.add_argument('--release', action='store_true', help='append config/lkl-release.fragment: no tracepoints or counters (make INNEROS_PROFILE=release)')
     p.add_argument('--cache', type=Path, default=Path.home() / '.cache/lkl-core/kernel-v1')
     p.add_argument('--cache-gb', type=float, default=12)
     args = p.parse_args()
@@ -178,7 +179,8 @@ def main():
     pin = (ROOT / 'kernel/.upstream').read_text().strip()
     commit, baseline = upstream_config(args.source, pin)
     toolchain, environment = toolchain_identity(args.cc), build_environment()
-    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.ps5_kernel, args.thp, args.smp, args.diag, args.usb)
+    variant = (args.containers, args.ps5_kernel, args.thp, args.smp, args.diag, args.usb, args.release)
+    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, *variant)
     if args.identity:
         print(content_key(inputs))
         return
@@ -217,6 +219,11 @@ def main():
         if digest(usb) != inputs['usb_fragment_sha256']:
             raise ValueError('USB kernel configuration changed while snapshotting')
         fragment += b'\n' + usb
+    if args.release:
+        release = (ROOT / 'config/lkl-release.fragment').read_bytes()
+        if digest(release) != inputs['release_fragment_sha256']:
+            raise ValueError('release kernel configuration changed while snapshotting')
+        fragment += b'\n' + release
 
     def build(entry):
         src = materialize(entry, args.source, commit, ROOT / 'kernel', inputs)
@@ -235,9 +242,11 @@ def main():
         run(*command, 'olddefconfig')
         required = (ROOT / 'config/required-kernel-options.txt').read_text()
         if args.host_mode == 'kernel':
-            required += '\nCONFIG_FTRACE_SYSCALLS=y\nCONFIG_STACKTRACE=y\nCONFIG_ARCH_STACKWALK=y\n'
+            required += '\nCONFIG_STACKTRACE=y\nCONFIG_ARCH_STACKWALK=y\n'
+            required += 'CONFIG_TRACEPOINTS=n\nCONFIG_LKL_PROFILING=n\n' if args.release else 'CONFIG_FTRACE_SYSCALLS=y\n'
         if args.ps5_kernel:
-            required += '\nCONFIG_LKL_VMALLOC_WINDOW_MB=576\nCONFIG_LKL_EXT_USER_STATS=y\nCONFIG_LKL_PS5_SCANOUT_CONTIG=y\nCONFIG_INPUT_JOYDEV=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
+            required += '\nCONFIG_LKL_EXT_USER_STATS=' + ('n' if args.release else 'y')
+            required += '\nCONFIG_LKL_VMALLOC_WINDOW_MB=576\nCONFIG_LKL_PS5_SCANOUT_CONTIG=y\nCONFIG_INPUT_JOYDEV=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
         if args.thp:
             required += '\nCONFIG_LKL_EXT_USER_THP=y\nCONFIG_TRANSPARENT_HUGEPAGE=y\n'
         if args.smp:
@@ -254,7 +263,7 @@ def main():
         run(*command, '-j' + args.jobs, 'all')
         export_builtin_metadata(entry, obj)
         (obj / '.lkl-kcflags').write_text(args.kcflags)
-        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.ps5_kernel, args.thp, args.smp, args.diag, args.usb):
+        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, *variant):
             raise ValueError('kernel inputs changed during build; cache entry not published')
 
     cache = KernelCache(args.cache, int(args.cache_gb * 1024 ** 3))

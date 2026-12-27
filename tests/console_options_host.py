@@ -2,7 +2,7 @@
 """The FreeBSD build of the core is the console's test build: it must take every option the console's build takes, or name it here as one only Sony's kernel can run.
 
 Both builds' options are what the compiler sees: core/include/lkl_target.h preprocessed with the flags core/build/core.mk gives each build (the PS5 one with the release
-recipe, ps5/release/core.env), and the make variables that choose the guest kernel.  A difference that is not in CONSOLE_ONLY fails: give the test build the console's value
+recipe, ps5/release/core.env), and the make variables that choose the guest kernel, in both build profiles.  A difference that is not in CONSOLE_ONLY fails: give the test build the console's value
 (core/include/lkl_target.h, or core/build/core.mk for the kernel side), or add it below with what of Sony's it needs."""
 import os
 from pathlib import Path
@@ -39,7 +39,7 @@ CONSOLE_ONLY = {
     # what only the console's recorder reads
     'LKL_TARGET_LEASE_STACKS': RECORDER, 'LKL_TARGET_SMP_WATCHDOG_STATS': RECORDER, 'LKL_TARGET_STATS_PERIOD_NS': RECORDER, 'LKL_PF': RECORDER, 'LKL_TARGET_PF': RECORDER,
     'LKL_BOOT_LEDGER': RECORDER, 'LKL_TARGET_BOOT_LEDGER': RECORDER, 'LKL_GPU_TIMELINE': RECORDER, 'LKL_TARGET_GPU_TIMELINE': RECORDER, 'LKL_CENSUS': RECORDER,
-    'LKL_TARGET_CENSUS': RECORDER, 'LKL_TARGET_PROF_SEMUP': RECORDER, 'LKL_TARGET_PROF_MEM': RECORDER, 'LKL_TARGET_PROF_BLK': RECORDER,
+    'LKL_TARGET_CENSUS': RECORDER, 'LKL_TARGET_PROF_MM': RECORDER, 'LKL_TARGET_PROF_SEMUP': RECORDER, 'LKL_TARGET_PROF_MEM': RECORDER, 'LKL_TARGET_PROF_BLK': RECORDER,
     'LKL_PROF_GROUPS': RECORDER + ': the release asks for 63, the test build has all but the sampler (16) and stack (32) groups',
     'LKL_TARGET_PROF_SAMPLER': RECORDER, 'LKL_TARGET_PROF_STACKS': RECORDER,
 }
@@ -47,12 +47,12 @@ CONSOLE_ONLY = {
 MAKE_VARS = ('CORE_SMP', 'CORE_CONTAINERS', 'CORE_USBIP', 'CORE_PS5_KERNEL', 'CORE_THP', 'CORE_DIAG', 'CONSOLE_KCFLAGS')
 
 
-def recipe():
+def recipe(profile):
     """The release recipe's own values (sourced, as ps5/release/build-core.sh does)."""
     names = ('PS5_EXTRA_CFLAGS', 'KCFLAGS', 'CORE_SMP', 'CORE_CONTAINERS', 'CORE_USBIP', 'PS5_CORE_STAGES', 'LKL_CORE_TEST')
     script = '. ps5/release/core.env; ' + '; '.join(f'printf "%s\\0" "${name}"' for name in names)
-    out = subprocess.run(['sh', '-c', script], cwd=ROOT, env={'PATH': os.environ['PATH']}, check=True, capture_output=True, text=True).stdout
-    return dict(zip(names, out.split('\0')))
+    out = subprocess.run(['sh', '-c', script], cwd=ROOT, env={'PATH': os.environ['PATH'], 'INNEROS_PROFILE': profile}, check=True, capture_output=True, text=True).stdout
+    return dict(zip(names, out.split('\0')), INNEROS_PROFILE=profile)
 
 
 def make_values(variables):
@@ -89,11 +89,13 @@ def defines(flags):
 
 
 class ConsoleOptions(unittest.TestCase):
+    profile = 'profiled'
+
     @classmethod
     def setUpClass(cls):
-        console = recipe()
+        console = recipe(cls.profile)
         cls.ps5 = make_values(dict(LKL_TARGET='ps5', **console))
-        cls.test = make_values(dict(LKL_TARGET='freebsd', CORE_SMP='1', LKL_CORE_TEST='1'))
+        cls.test = make_values(dict(LKL_TARGET='freebsd', CORE_SMP='1', LKL_CORE_TEST='1', INNEROS_PROFILE=cls.profile))
         cls.console_kcflags = console['KCFLAGS']
 
     def test_core_options(self):
@@ -111,6 +113,18 @@ class ConsoleOptions(unittest.TestCase):
         # core.mk CONSOLE_KCFLAGS holds what the recipe puts into the kernel; LKL_PF is the recorder
         kernel = {f for f in shlex.split(self.console_kcflags) if not f.startswith(('-DLKL_PF=', '-DPF_'))}
         self.assertLessEqual(kernel, set(self.test['CONSOLE_KCFLAGS'].split()), 'kernel flags of the release recipe the test build lacks')
+
+
+class ReleaseProfile(ConsoleOptions):
+    profile = 'release'
+
+    def test_nothing_is_recorded(self):
+        for flags in (self.ps5['CORE_CFLAGS'], self.test['CORE_CFLAGS']):
+            macros = defines(flags)
+            on = [name for name in macros if re.search(r'TRACE$|PROF_|PROFILING$|_PF$|GPU_PIPE$|TIMELINE$|CENSUS$|LEDGER$|PROC_STEPS$|SLOW_JOB$|REGION_STATS$|PRI_BORN$', name)
+                  and value_of(name, macros) not in (0, False)]
+            self.assertFalse(on)
+        self.assertNotIn('-D', self.ps5['CONSOLE_KCFLAGS'] + self.console_kcflags)
 
 
 if __name__ == '__main__':

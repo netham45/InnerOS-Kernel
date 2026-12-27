@@ -1,0 +1,6 @@
+# The release build profile (make INNEROS_PROFILE=release, docs/BUILD_PROFILES.md): the last fragment, over the others.
+# This architecture has no jump labels, so every tracepoint the kernel passes is a load and a branch even when nobody listens.
+# Hung-task and crash stacks need only CONFIG_STACKTRACE, which stays.
+# CONFIG_FTRACE is not set
+# CONFIG_LKL_EXT_USER_STATS is not set
+# CONFIG_LKL_PROFILING is not set
