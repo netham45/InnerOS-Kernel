@@ -1263,8 +1263,13 @@ static long lkl_ext_invoke(struct pt_regs *regs, unsigned long nr)
 		lkl_futex_note(group, op, r, lkl_cpu_acct_tsc() - t0);
 		return r;
 	}
-	return handler(regs->di, regs->si, regs->dx, regs->r10, regs->r8,
-		       regs->r9);
+	r = handler(regs->di, regs->si, regs->dx, regs->r10, regs->r8,
+		    regs->r9);
+	if (nr == 17 && READ_ONCE(lkl_wine_patch)) {	/* pread64: asm/wine_post.h */
+		current->thread.wine_read_pos = regs->r10;
+		current->thread.wine_read_len = r > 0 ? r : 0;
+	}
+	return r;
 }
 
 /*
