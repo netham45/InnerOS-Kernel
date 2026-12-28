@@ -41,7 +41,6 @@
 #include <linux/swapops.h>
 #include <linux/wait_bit.h>
 #include <linux/part_stat.h>
-#include <linux/prefetch.h>
 #include <linux/kernel_read_file.h>
 
 #include "zram_drv.h"
@@ -638,12 +637,8 @@ static int zram_chunk_pages(struct block_device *bdev, pgoff_t index, pgoff_t *o
 	unsigned int i;
 	int n = 0;
 
-	if (!zram_test_flag(zram, index, ZRAM_WB) || zram->backing_dev) {
-		/* It is read next. */
-		if (!zram_test_flag(zram, index, ZRAM_SAME))
-			prefetch((void *)zram_get_handle(zram, index));
+	if (!zram_test_flag(zram, index, ZRAM_WB) || zram->backing_dev)
 		return 0;
-	}
 	if (!offsets)
 		return 1;
 
@@ -682,17 +677,13 @@ static u64 zram_unused_ms(ktime_t used)
 	return max_t(s64, ktime_ms_delta(ktime_get_boottime(), used), 0);
 }
 
-/* A program takes a page back.  Its slot is locked. */
-static void zram_taken_back(struct zram *zram, u32 index)
+/* A program takes a page back. */
+static void zram_count_back(struct zram *zram, ktime_t used)
 {
-	const ktime_t used = zram->table[index].ac_time;
 	unsigned int i;
 	int faded = 0;
 
-	zram_accessed(zram, index);
-	if (!used)
-		return;
-	atomic_inc(&zram->wb_back[zram_step(max_t(s64, ktime_ms_delta(zram->table[index].ac_time, used), 0))]);
+	atomic_inc(&zram->wb_back[zram_step(zram_unused_ms(used))]);
 	if (atomic_inc_return(&zram->wb_backs) != 64 * ZRAM_COLD_SHARE)
 		return;
 	for (i = 0; i < ZRAM_STEPS; i++) {
@@ -759,7 +750,6 @@ static void zram_free_dead_slots(struct zram *zram)
 #else
 static u64 zram_disk_room(struct zram *zram) { return 0; }
 static void zram_chunk_put(struct zram *zram, unsigned long element) {}
-static void zram_taken_back(struct zram *zram, u32 index) { zram_accessed(zram, index); }
 #endif
 
 static void free_block_bdev(struct zram *zram, unsigned long blk_idx)
@@ -2065,7 +2055,7 @@ static bool zram_write_cold_chunk(struct zram *zram, struct page **pages, bool u
 		}
 		used = zram->table[index[i]].ac_time;
 		zram_free_page(zram, index[i]);
-		zram->table[index[i]].ac_time = used;	/* zram_taken_back() wants it */
+		zram->table[index[i]].ac_time = used;	/* zram_count_back() wants it */
 		zram_clear_flag(zram, index[i], ZRAM_UNDER_WB);
 		zram_set_flag(zram, index[i], ZRAM_WB);
 		zram_set_element(zram, index[i], element);
@@ -2207,42 +2197,6 @@ static unsigned long zram_wb_scan(struct shrinker *shrinker, struct shrink_contr
 	return SHRINK_STOP;
 }
 
-/* linux/swap_disk.h */
-static int zram_swap_read(struct block_device *bdev, pgoff_t index, struct page *page)
-{
-	struct zram *zram = bdev->bd_disk->private_data;
-	int ret = -EAGAIN;
-
-	zram_slot_lock(zram, index);
-	if (!zram_test_flag(zram, index, ZRAM_WB))
-		ret = zram_read_from_zspool(zram, page, index);
-	if (!ret)
-		zram_taken_back(zram, index);
-	zram_slot_unlock(zram, index);
-	if (ret)
-		return ret;
-
-	part_stat_lock();
-	part_stat_inc(bdev, ios[STAT_READ]);
-	part_stat_add(bdev, sectors[STAT_READ], SECTORS_PER_PAGE);
-	part_stat_unlock();
-	return 0;
-}
-
-static void zram_swap_expect(struct block_device *bdev, pgoff_t index)
-{
-	struct zram *zram = bdev->bd_disk->private_data;
-
-	prefetch(&zram->table[index]);
-}
-
-static const struct swap_memory_ops zram_swap_ops = {
-	.fops		= &zram_devops,
-	.neighbours	= zram_chunk_pages,
-	.read		= zram_swap_read,
-	.expect		= zram_swap_expect,
-};
-
 /* The swap disk goes away: its pages come back into memory, compressed.  Their programs may be reading them from the disk, so no slot is freed before that is over. */
 static int zram_wb_swapoff(struct notifier_block *nb, unsigned long type, void *unused)
 {
@@ -2363,13 +2317,13 @@ static int __init zram_wb_init(void)
 		kmem_cache_destroy(zram_chunk_cache);
 		return -ENOMEM;
 	}
-	swap_disk_set_memory(&zram_swap_ops);
+	swap_disk_set_neighbours(&zram_devops, zram_chunk_pages);
 	return 0;
 }
 
 static void zram_wb_exit(void)
 {
-	swap_disk_set_memory(NULL);
+	swap_disk_set_neighbours(NULL, NULL);
 	destroy_workqueue(zram_wb_wq);
 	kmem_cache_destroy(zram_chunk_cache);
 }
@@ -2747,7 +2701,11 @@ static void zram_bio_read(struct zram *zram, struct bio *bio)
 		/* InnerOS overlay: what swap reads along nobody has asked for yet. */
 		if (!(bio->bi_opf & REQ_RAHEAD)) {
 			zram_slot_lock(zram, index);
-			zram_taken_back(zram, index);
+#ifdef CONFIG_ZRAM_WRITEBACK_SWAP
+			if (zram->table[index].ac_time)
+				zram_count_back(zram, zram->table[index].ac_time);
+#endif
+			zram_accessed(zram, index);
 			zram_slot_unlock(zram, index);
 		}
 

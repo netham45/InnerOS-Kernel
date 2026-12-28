@@ -7,9 +7,7 @@
 
 struct block_device;
 struct block_device_operations;
-struct folio;
 struct notifier_block;
-struct page;
 
 /*
  * InnerOS: slots of the swap disk for pages that zram moves out of memory (mm/swapfile.c).  The best swap device that is not memory gives them while it is less than three
@@ -36,29 +34,16 @@ int swap_disk_off_unregister(struct notifier_block *nb);
 #define SWAP_BACK_BLOCKS	7
 #define SWAP_BACK_SPAN		256
 
-/*
- * swap_read_memory(): fills @folio, a locked one with a swap entry, if the entry's page is in zram's memory; false: it is not, or it is damaged, and is to be read as from a disk.
- * There is no bio: nothing is submitted, waited for or completed.
- * swap_expect_read(): the entry is looked up and read in a moment.  What that needs of it starts to come from memory now, all at once.
- */
 #ifdef CONFIG_SWAP
 int swap_disk_neighbours(swp_entry_t entry, pgoff_t offsets[SWAP_DISK_CHUNK]);
-bool swap_read_memory(struct folio *folio);
-void swap_expect_read(swp_entry_t entry);
 #else
 static inline int swap_disk_neighbours(swp_entry_t entry, pgoff_t offsets[SWAP_DISK_CHUNK])
 {
 	return 0;
 }
 #endif
-
-/* zram answers for its devices, those with @fops; NULL: it is gone. */
-struct swap_memory_ops {
-	const struct block_device_operations *fops;
-	int (*neighbours)(struct block_device *bdev, pgoff_t offset, pgoff_t *offsets);
-	int (*read)(struct block_device *bdev, pgoff_t offset, struct page *page);
-	void (*expect)(struct block_device *bdev, pgoff_t offset);
-};
-void swap_disk_set_memory(const struct swap_memory_ops *ops);
+/* zram answers for its devices, those with @fops; NULL, NULL: it is gone. */
+void swap_disk_set_neighbours(const struct block_device_operations *fops,
+			      int (*neighbours)(struct block_device *bdev, pgoff_t offset, pgoff_t *offsets));
 
 #endif /* _LINUX_SWAP_DISK_H */

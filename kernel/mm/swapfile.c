@@ -43,7 +43,6 @@
 #include <linux/suspend.h>
 #include <linux/zswap.h>
 #include <linux/plist.h>
-#include <linux/prefetch.h>
 #include <linux/swap_disk.h>
 
 #include <asm/tlbflush.h>
@@ -51,9 +50,6 @@
 #include <linux/swapops.h>
 #include <linux/swap_cgroup.h>
 #include "internal.h"
-#ifdef CONFIG_MEMCG
-#include "memcontrol-v1.h"
-#endif
 #include "swap.h"
 
 static bool swap_count_continued(struct swap_info_struct *, pgoff_t,
@@ -975,12 +971,8 @@ static void add_to_avail_list(struct swap_info_struct *si)
 	spin_unlock(&swap_avail_lock);
 }
 
-/*
- * InnerOS: what freed slots still hold goes: the page on a zram device, the shadow.  The slots are the caller's until their swap_map entries are 0, so
- * the device's lock is not needed.
- */
-static void swap_range_empty(struct swap_info_struct *si, unsigned long offset,
-			     unsigned int nr_entries)
+static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
+			    unsigned int nr_entries)
 {
 	unsigned long begin = offset;
 	unsigned long end = offset + nr_entries - 1;
@@ -994,6 +986,15 @@ static void swap_range_empty(struct swap_info_struct *si, unsigned long offset,
 	for (i = 0; i < nr_entries; i++)
 		clear_bit(offset + i, si->zeromap);
 
+	if (offset < si->lowest_bit)
+		si->lowest_bit = offset;
+	if (end > si->highest_bit) {
+		bool was_full = !si->highest_bit;
+
+		WRITE_ONCE(si->highest_bit, end);
+		if (was_full && (si->flags & SWP_WRITEOK))
+			add_to_avail_list(si);
+	}
 	if (si->flags & SWP_BLKDEV)
 		swap_slot_free_notify =
 			si->bdev->bd_disk->fops->swap_slot_free_notify;
@@ -1006,22 +1007,6 @@ static void swap_range_empty(struct swap_info_struct *si, unsigned long offset,
 		offset++;
 	}
 	clear_shadow_from_swap_cache(si->type, begin, end);
-}
-
-static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
-			    unsigned int nr_entries)
-{
-	unsigned long end = offset + nr_entries - 1;
-
-	if (offset < si->lowest_bit)
-		si->lowest_bit = offset;
-	if (end > si->highest_bit) {
-		bool was_full = !si->highest_bit;
-
-		WRITE_ONCE(si->highest_bit, end);
-		if (was_full && (si->flags & SWP_WRITEOK))
-			add_to_avail_list(si);
-	}
 
 	/*
 	 * Make sure that try_to_unuse() observes si->inuse_pages reaching 0
@@ -1384,47 +1369,25 @@ struct block_device *swap_disk_sector(swp_entry_t slot, sector_t *sector)
 }
 EXPORT_SYMBOL_GPL(swap_disk_sector);
 
-static const struct swap_memory_ops *swap_memory;
+static const struct block_device_operations *zram_fops;
+static int (*zram_neighbours)(struct block_device *bdev, pgoff_t offset, pgoff_t *offsets);
 
-void swap_disk_set_memory(const struct swap_memory_ops *ops)
+void swap_disk_set_neighbours(const struct block_device_operations *fops,
+			      int (*neighbours)(struct block_device *bdev, pgoff_t offset, pgoff_t *offsets))
 {
-	smp_store_release(&swap_memory, ops);
+	zram_neighbours = neighbours;
+	smp_store_release(&zram_fops, fops);
 }
-EXPORT_SYMBOL_GPL(swap_disk_set_memory);
-
-/* The device is one of zram's, or NULL */
-static const struct swap_memory_ops *swap_memory_of(const struct swap_info_struct *si)
-{
-	const struct swap_memory_ops *ops = smp_load_acquire(&swap_memory);
-
-	return ops && (data_race(si->flags) & (SWP_BLKDEV | SWP_SYNCHRONOUS_IO)) == (SWP_BLKDEV | SWP_SYNCHRONOUS_IO) &&
-	       si->bdev->bd_disk->fops == ops->fops ? ops : NULL;
-}
+EXPORT_SYMBOL_GPL(swap_disk_set_neighbours);
 
 int swap_disk_neighbours(swp_entry_t entry, pgoff_t offsets[SWAP_DISK_CHUNK])
 {
-	const struct swap_info_struct *si = swp_swap_info(entry);
-	const struct swap_memory_ops *ops = swap_memory_of(si);
+	struct swap_info_struct *si = swp_swap_info(entry);
 
-	return ops ? ops->neighbours(si->bdev, swp_offset(entry), offsets) : 0;
-}
-
-bool swap_read_memory(struct folio *folio)
-{
-	const struct swap_info_struct *si = swp_swap_info(folio->swap);
-	const struct swap_memory_ops *ops = folio_test_large(folio) ? NULL : swap_memory_of(si);
-
-	return ops && !ops->read(si->bdev, swp_offset(folio->swap), folio_page(folio, 0));
-}
-
-void swap_expect_read(swp_entry_t entry)
-{
-	const struct swap_info_struct *si = swp_swap_info(entry);
-	const struct swap_memory_ops *ops = swap_memory_of(si);
-
-	prefetch(&si->swap_map[swp_offset(entry)]);
-	if (ops)
-		ops->expect(si->bdev, swp_offset(entry));
+	if ((data_race(si->flags) & (SWP_BLKDEV | SWP_SYNCHRONOUS_IO)) != (SWP_BLKDEV | SWP_SYNCHRONOUS_IO) ||
+	    si->bdev->bd_disk->fops != smp_load_acquire(&zram_fops))
+		return 0;
+	return zram_neighbours(si->bdev, swp_offset(entry), offsets);
 }
 
 static BLOCKING_NOTIFIER_HEAD(swap_disk_off);
@@ -1773,9 +1736,12 @@ fallback:
 	return has_cache;
 }
 
-/* The device's lock is held: empty slots (swap_range_empty()) can be given out again. */
-static void swap_entry_range_release(struct swap_info_struct *si, swp_entry_t entry,
-				     unsigned int nr_pages)
+/*
+ * Drop the last HAS_CACHE flag of swap entries, caller have to
+ * ensure all entries belong to the same cgroup.
+ */
+static void swap_entry_range_free(struct swap_info_struct *si, swp_entry_t entry,
+				  unsigned int nr_pages)
 {
 	unsigned long offset = swp_offset(entry);
 	unsigned char *map = si->swap_map + offset;
@@ -1790,19 +1756,8 @@ static void swap_entry_range_release(struct swap_info_struct *si, swp_entry_t en
 	dec_cluster_info_page(si, ci, nr_pages);
 	unlock_cluster(ci);
 
-	swap_range_free(si, offset, nr_pages);
-}
-
-/*
- * Drop the last HAS_CACHE flag of swap entries, caller have to
- * ensure all entries belong to the same cgroup.
- */
-static void swap_entry_range_free(struct swap_info_struct *si, swp_entry_t entry,
-				  unsigned int nr_pages)
-{
 	mem_cgroup_uncharge_swap(entry, nr_pages);
-	swap_range_empty(si, swp_offset(entry), nr_pages);
-	swap_entry_range_release(si, entry, nr_pages);
+	swap_range_free(si, offset, nr_pages);
 }
 
 static void cluster_swap_free_nr(struct swap_info_struct *si,
@@ -1898,56 +1853,13 @@ static int swp_entry_cmp(const void *ent1, const void *ent2)
 	return (int)swp_type(*e1) - (int)swp_type(*e2);
 }
 
-#ifdef CONFIG_MEMCG
-/* What __mem_cgroup_uncharge_swap() does for the slots of one cgroup */
-static void swap_uncharge_id(unsigned short id, unsigned int nr)
-{
-	struct mem_cgroup *memcg;
-
-	rcu_read_lock();
-	memcg = mem_cgroup_from_id(id);
-	if (memcg) {
-		if (!mem_cgroup_is_root(memcg))
-			page_counter_uncharge(do_memsw_account() ? &memcg->memsw : &memcg->swap, nr);
-		mod_memcg_state(memcg, MEMCG_SWAP, -(int)nr);
-		mem_cgroup_id_put_many(memcg, nr);
-	}
-	rcu_read_unlock();
-}
-#else
-static void swap_uncharge_id(unsigned short id, unsigned int nr) { }
-#endif
-
 void swapcache_free_entries(swp_entry_t *entries, int n)
 {
 	struct swap_info_struct *p, *prev;
-	unsigned short id, charged = 0;
-	unsigned int nr = 0;
 	int i;
 
 	if (n <= 0)
 		return;
-
-	/* InnerOS: most of the work, before the lock that every other CPU needs to swap out; and one uncharge for all slots of a cgroup, that goes up its whole tree. */
-	for (i = 0; i < n; i++) {
-		p = _swap_info_get(entries[i]);
-		if (!p) {
-			entries[i].val = 0;
-			continue;
-		}
-		if (!mem_cgroup_disabled()) {
-			id = swap_cgroup_record(entries[i], 0, 1);
-			if (id != charged && nr) {
-				swap_uncharge_id(charged, nr);
-				nr = 0;
-			}
-			charged = id;
-			nr++;
-		}
-		swap_range_empty(p, swp_offset(entries[i]), 1);
-	}
-	if (nr)
-		swap_uncharge_id(charged, nr);
 
 	prev = NULL;
 	p = NULL;
@@ -1962,7 +1874,7 @@ void swapcache_free_entries(swp_entry_t *entries, int n)
 	for (i = 0; i < n; ++i) {
 		p = swap_info_get_cont(entries[i], prev);
 		if (p)
-			swap_entry_range_release(p, entries[i], 1);
+			swap_entry_range_free(p, entries[i], 1);
 		prev = p;
 	}
 	if (p)
@@ -4271,10 +4183,6 @@ void __folio_throttle_swaprate(struct folio *folio, gfp_t gfp)
 {
 	struct swap_info_struct *si, *next;
 	int nid = folio_nid(folio);
-
-	/* InnerOS: only these two ever call a cgroup congested.  Every fault for a new page or a swapped one went up the tree of its cgroup to ask. */
-	if (!IS_ENABLED(CONFIG_BLK_CGROUP_IOLATENCY) && !IS_ENABLED(CONFIG_BLK_CGROUP_IOCOST))
-		return;
 
 	if (!(gfp & __GFP_IO))
 		return;

@@ -37,20 +37,6 @@
 #include "swap.h"
 
 static DEFINE_PER_CPU(struct swap_slots_cache, swp_slots);
-
-/*
- * InnerOS: a full batch of returned slots goes to a worker, whose CPU is another one if any is free.  Emptying a slot (its page on the zram device, its shadow, its
- * cgroup's charge) took 1.7 to 2.5 us of the 10 to 16 us that a program waited for a page from zram.  While the worker still has the last batch, the next one is given
- * back here.
- */
-struct swap_slots_back {
-	swp_entry_t *slots;
-	int nr;			/* not 0: the worker's */
-	struct work_struct work;
-};
-static DEFINE_PER_CPU(struct swap_slots_back, swp_slots_back);
-static struct workqueue_struct *swap_slots_wq;
-
 static bool	swap_slot_cache_active;
 bool	swap_slot_cache_enabled;
 static bool	swap_slot_cache_initialized;
@@ -125,19 +111,10 @@ out:
 	return swap_slot_cache_active;
 }
 
-static void swap_slots_give_back(struct work_struct *work)
-{
-	struct swap_slots_back *back = container_of(work, struct swap_slots_back, work);
-
-	swapcache_free_entries(back->slots, back->nr);
-	smp_store_release(&back->nr, 0);
-}
-
 static int alloc_swap_slot_cache(unsigned int cpu)
 {
 	struct swap_slots_cache *cache;
-	struct swap_slots_back *back = &per_cpu(swp_slots_back, cpu);
-	swp_entry_t *slots, *slots_ret, *slots_back;
+	swp_entry_t *slots, *slots_ret;
 
 	/*
 	 * Do allocation outside swap_slots_cache_mutex
@@ -151,12 +128,8 @@ static int alloc_swap_slot_cache(unsigned int cpu)
 
 	slots_ret = kvcalloc(SWAP_SLOTS_CACHE_SIZE, sizeof(swp_entry_t),
 			     GFP_KERNEL);
-	slots_back = kvcalloc(SWAP_SLOTS_CACHE_SIZE, sizeof(swp_entry_t),
-			      GFP_KERNEL);
-	if (!slots_ret || !slots_back) {
+	if (!slots_ret) {
 		kvfree(slots);
-		kvfree(slots_ret);
-		kvfree(slots_back);
 		return -ENOMEM;
 	}
 
@@ -168,7 +141,6 @@ static int alloc_swap_slot_cache(unsigned int cpu)
 
 		kvfree(slots);
 		kvfree(slots_ret);
-		kvfree(slots_back);
 
 		return 0;
 	}
@@ -176,13 +148,11 @@ static int alloc_swap_slot_cache(unsigned int cpu)
 	if (!cache->lock_initialized) {
 		mutex_init(&cache->alloc_lock);
 		spin_lock_init(&cache->free_lock);
-		INIT_WORK(&back->work, swap_slots_give_back);
 		cache->lock_initialized = true;
 	}
 	cache->nr = 0;
 	cache->cur = 0;
 	cache->n_ret = 0;
-	back->slots = slots_back;
 	/*
 	 * We initialized alloc_lock and free_lock earlier.  We use
 	 * !cache->slots or !cache->slots_ret to know if it is safe to acquire
@@ -200,7 +170,6 @@ static void drain_slots_cache_cpu(unsigned int cpu, unsigned int type,
 				  bool free_slots)
 {
 	struct swap_slots_cache *cache;
-	struct swap_slots_back *back = &per_cpu(swp_slots_back, cpu);
 	swp_entry_t *slots = NULL;
 
 	cache = &per_cpu(swp_slots, cpu);
@@ -225,13 +194,6 @@ static void drain_slots_cache_cpu(unsigned int cpu, unsigned int type,
 		}
 		spin_unlock_irq(&cache->free_lock);
 		kvfree(slots);
-
-		/* No batch follows: the cache is off, or this one has no slots_ret any more. */
-		flush_work(&back->work);
-		if (free_slots) {
-			kvfree(back->slots);
-			back->slots = NULL;
-		}
 	}
 }
 
@@ -280,10 +242,6 @@ void enable_swap_slots_cache(void)
 	if (!swap_slot_cache_initialized) {
 		int ret;
 
-		if (!swap_slots_wq)
-			swap_slots_wq = alloc_workqueue("swap_slots", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-		if (!swap_slots_wq)
-			goto out_unlock;
 		ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "swap_slots_cache",
 					alloc_swap_slot_cache, free_slot_cache);
 		if (WARN_ONCE(ret < 0, "Cache allocation failed (%s), operating "
@@ -314,13 +272,12 @@ static int refill_swap_slots_cache(struct swap_slots_cache *cache)
 
 void free_swap_slot(swp_entry_t entry)
 {
-	const unsigned int cpu = raw_smp_processor_id();
-	struct swap_slots_cache *cache = &per_cpu(swp_slots, cpu);
-	struct swap_slots_back *back = &per_cpu(swp_slots_back, cpu);
+	struct swap_slots_cache *cache;
 
 	/* Large folio swap slot is not covered. */
 	zswap_invalidate(entry);
 
+	cache = raw_cpu_ptr(&swp_slots);
 	if (likely(use_swap_slot_cache && cache->slots_ret)) {
 		spin_lock_irq(&cache->free_lock);
 		/* Swap slots cache may be deactivated before acquiring lock */
@@ -335,13 +292,7 @@ void free_swap_slot(swp_entry_t entry)
 			 * Set it to 0 to indicate it is available for
 			 * allocation in global pool
 			 */
-			if (!smp_load_acquire(&back->nr)) {
-				swap(cache->slots_ret, back->slots);
-				back->nr = cache->n_ret;
-				queue_work(swap_slots_wq, &back->work);
-			} else {
-				swapcache_free_entries(cache->slots_ret, cache->n_ret);
-			}
+			swapcache_free_entries(cache->slots_ret, cache->n_ret);
 			cache->n_ret = 0;
 		}
 		cache->slots_ret[cache->n_ret++] = entry;

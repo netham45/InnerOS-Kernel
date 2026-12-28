@@ -687,16 +687,6 @@ static void swap_read_folio_bdev_sync(struct folio *folio,
 {
 	struct bio_vec bv;
 	struct bio bio;
-	bool here;
-
-	LKL_PF_SWAP_SUBMIT(MEM_SWAP_READ, folio, swap_folio_sector(folio) + get_start_sect(sis->bdev),
-		disk_devt(sis->bdev->bd_disk), here = swap_read_memory(folio));
-	if (here) {
-		count_vm_event(PSWPIN);
-		folio_mark_uptodate(folio);
-		folio_unlock(folio);
-		return;
-	}
 
 	bio_init(&bio, sis->bdev, &bv, 1, REQ_OP_READ);
 	bio.bi_iter.bi_sector = swap_folio_sector(folio);
