@@ -128,7 +128,6 @@ M = [
     ("spin: no end", "        if (lkl_core_host_ops.time() - start >= SPIN_NS)\n            break;\n", ""),
     ("spin: a holder off its CPU is waited for", "        if (running == 0)\n            return 0;\n", ""),
     ("spin: threads in line for the CPU ignored", "&& lkl_host_pri_hook(td, LKL_PRI_ROLE_QUEUED))", "&& lkl_host_pri_hook(td, LKL_PRI_ROLE_QUEUED) && 0)"),
-    ("spin: threads in line end every spin anew", "lkl_host_pri_hook(td, LKL_PRI_ROLE_QUEUED))\n            break;", "lkl_host_pri_hook(td, LKL_PRI_ROLE_QUEUED))\n            return 0;"),
     ("spin: a running holder is not enough", "        if (running > 0)\n            unknown = 0;\n        else if", "        if"),
     ("spin: one look without an owner ends it", "#define SPIN_UNKNOWN 4u", "#define SPIN_UNKNOWN 1u"),
     ("spin: long waits spin every time", "    __atomic_store_n(skip, (u8)((1u << n) - 1u), __ATOMIC_RELAXED);\n", ""),

@@ -1281,10 +1281,8 @@ static void test_futex_spin(void)
     a = fresh();
     W.running = -1; W.change_at = 0; W.queued = 1;
     CHECK(waits(a, OP_WAIT_PRIVATE, 0) == 5 && W.queued_calls == 1);
-    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == 1);                   /* the next waits do not look again, as after a long wait */
     CHECK(waits(a, OP_WAIT_PRIVATE, 0) == 5);
     /* ... or nobody waits, then every holder that can run does */
-    a = fresh();
     W.queued = 0; W.change_at = 10;
     CHECK(waits(a, OP_WAIT_PRIVATE, 0) == -10);
     W.owner = 0;                                                /* a word at the end of a page is read alone: nothing beyond it */

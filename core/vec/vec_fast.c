@@ -447,8 +447,7 @@ futex_frame(void *arg)
  * The bounded spin of a thread that is about to sleep on a lock word.  Most guest locks are held for about a microsecond, a host sleep and its wake cost hundreds: the caller polls the word first.
  * It holds no CPU token and runs at the thread's own priority, so the holder can always take a token and be put on a CPU.  The spin ends
  *   - at once when the holder is known (the PI word names it, and so does a glibc mutex, whose owner is the third word) and is not on a CPU;
- *   - after SPIN_UNKNOWN polls when the holder is not known and guest threads wait for this CPU: one of them may be the holder.  It counts as a spin the word outlasts: with every CPU
- *     busy each wait would pay for those polls;
+ *   - after SPIN_UNKNOWN polls when the holder is not known and guest threads wait for this CPU: one of them may be the holder;
  *   - at a kick, a signal or a kill;
  *   - after SPIN_NS.  A word that outlasts the spin is a long wait (an event, a condition variable): the next 1, 3, 7 ... 63 waits on it sleep at once, until a spin succeeds again.
  * Returns 1 when the word changed (PI: when the lock is free), 0 when the caller has to sleep.
@@ -499,7 +498,7 @@ fast_futex_spin(void *td, struct lkl_ktask *kt, unsigned long uaddr, u32 expect,
         if (running > 0)
             unknown = 0;
         else if (++unknown >= SPIN_UNKNOWN && lkl_host_pri_hook != NULL && lkl_host_pri_hook(td, LKL_PRI_ROLE_QUEUED))
-            break;
+            return 0;
         if (lkl_core_host_ops.time() - start >= SPIN_NS)
             break;
         for (i = 0; i < SPIN_PAUSES; i++)
