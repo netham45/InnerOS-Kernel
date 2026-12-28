@@ -966,7 +966,7 @@ free:
 	free_pages_exact(map, bytes);
 }
 
-/* InnerOS overlay: called under swap's spinlocks for every freed slot of swap on this disk. */
+/* InnerOS overlay: called for every freed slot of swap on this disk, often under swap's spinlocks. */
 static void virtblk_swap_slot_free(struct block_device *bdev, unsigned long offset)
 {
 	struct virtio_blk *vblk = bdev->bd_disk->private_data;

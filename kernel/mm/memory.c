@@ -4397,6 +4397,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	si = get_swap_device(entry);
 	if (unlikely(!si))
 		goto out;
+	swap_expect_read(entry);
 #if defined(LKL_PF) && LKL_PF
 	pf_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
 	if (lkl_pf_on(pf_start))
