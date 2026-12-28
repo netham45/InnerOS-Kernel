@@ -684,9 +684,6 @@ def main():
             before = memory()['MemAvailable']
             play = Game()
             wait_for('the game', lambda: guest('pgrep -x game_load', 20), 30, 1)
-            if beside_mib := CONFIG['game'].get('beside'):  # by hand: the game has to borrow the memory kept for screen images
-                guest('cp -f game/game_load game/beside; systemd-run --user --quiet --collect --unit=dg-beside --working-directory=$HOME/game '
-                      f'sh -c "./beside big {beside_mib} 4 60 > beside.jsonl; echo exit \\$? >> beside.jsonl"')
             time.sleep(5)
             if 'devices' in PARTS:
                 others += [beside('container', container), beside('usb', usb_stick), beside('sound', sound), beside('controller', controller)]
@@ -706,9 +703,6 @@ def main():
             play.wait_level(game.LEVELS - 1, 240)
             for other in others:
                 other.join(300)
-            if beside_mib:
-                wait_for('the program beside the game', lambda: 'exit ' in (guest('cat game/beside.jsonl', 20) or ''), 120, 2)
-                (TOP / 'beside.jsonl').write_text(guest('cat game/beside.jsonl', 20) or 'no answer')
             after_game(play, before)
         for other in others:
             other.join(300)

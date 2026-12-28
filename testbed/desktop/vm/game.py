@@ -6,8 +6,7 @@ fullscreen, 19 more level changes follow without a pause, the game quits and a b
     play()      all of it, 2 to 5 minutes
 
 By itself, as root in the FreeBSD VM (check.py --only game starts it): game.py CONFIG RUN. In CONFIG's "game", for work by hand: "whole" looks at the
-Vulkan device and vkcube's windows first, "hold" keeps the desktop until /var/run/tb/release exists. run.py takes "want", and "beside": MiB of GPU memory
-that another program takes once the game was told how much there is, and keeps for a minute."""
+Vulkan device and vkcube's windows first, "hold" keeps the desktop until /var/run/tb/release exists."""
 import json
 import os
 import re
