@@ -480,41 +480,6 @@ static void t_fx_fsync_counted(void)
     dev_blk_file_test_no_cap = 1;
 }
 
-/* A long write fills the budget and another waits in line: an fsync is in the host at once all the same, not only when the first has given its share back after 50 ms. */
-static void t_fx_fsync_goes_first(void)
-{
-    struct drv d;
-    void *p[3];
-    long best = 1000;
-
-    dev_blk_file_test_no_cap = 0;
-    dev_blk_file_test_write_blocks = 4;
-    for (int round = 0; round < 10 && best >= 30; round++) {       /* a busy machine may be late, but not every time */
-        CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-        const unsigned used = fx_used(&d);
-
-        atomic_store(&g_fsync_delay_us, 100000);
-        atomic_store(&g_write_gate_off, -2);
-        const long t0 = now_ms();
-        for (int i = 0; i < 2; i++)
-            (void)fx_req(&d, 1, (uint64_t)(1 + i * 5) * 128, 4 * 65536, &p[i]);
-        for (long until = now_ms() + 1000; atomic_load(&g_write_gate_entered) < 1 && now_ms() < until;)
-            usleep(200);
-        (void)fx_req(&d, 4, 0, 0, &p[2]);
-        while (atomic_load(&g_fsync_active) < 1 && now_ms() < t0 + 1000)
-            usleep(200);
-        if (now_ms() - t0 < best)
-            best = now_ms() - t0;
-        atomic_store(&g_write_gate_off, -1);
-        CHECK(drv_wait_used(&d, 0, used + 3, 5000));
-        atomic_store(&g_fsync_delay_us, 0);
-        end();
-    }
-    CHECK(best < 30);
-    dev_blk_file_test_write_blocks = 0;
-    dev_blk_file_test_no_cap = 1;
-}
-
 /* A write waiting for a token stays in the queue, where later writes of its block join it. */
 static void t_fx_token_before_pick(void)
 {

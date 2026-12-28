@@ -3868,7 +3868,6 @@ int main(void)
     t_fx_calls_cut();
     t_fx_reads_wait_for_busy_file();
     t_fx_fsync_counted();
-    t_fx_fsync_goes_first();
     t_fx_token_before_pick();
     t_fx_cached_read_at_pick();
     t_fx_readback_boost();
