@@ -94,6 +94,21 @@ def press(said, done):
         time.sleep(0.06)
 
 
+def copies(way):
+    """`way`, and three seconds more of the fullscreen game's frames, counted: none may be copied. Two places do that. Our compositor draws a picture that the
+    display can't take, and says so. Xwayland copies a frame into a picture of its own unless the game's window has exactly the size of the game's picture;
+    then KWin puts Xwayland's picture on the display (a virgl texture), and the count of the game's own there (Venus blobs) stands still."""
+    log = drive.RUN / 'gpud.log'
+    after, first = log.stat().st_size, drive.gpu_stats()
+    time.sleep(3)
+    last = drive.gpu_stats()
+    drawn = re.findall(r'scanout path=composited reason=(\S+)', log.read_bytes()[after:].decode(errors='replace'))
+    if not first or not last:
+        return False, f'{way[1]}; no counts from the core'
+    shown, own = (last[key] - first[key] for key in ('sc_frames', 'sc_blob_binds'))
+    return way[0] and shown >= 10 and own == shown and not drawn, f"{way[1]}; of {shown} frames {own} were the game's own pictures" + (f', drawn anew: {drawn}' if drawn else '')
+
+
 def start(root, pieces, way_to_display):
     prepare(root)
     before = sum(pieces()[0])
@@ -112,7 +127,7 @@ def start(root, pieces, way_to_display):
             shown.setdefault(kind, log.stat().st_size)
         for kind in ('d3d11', 'd3d12'):
             if '"ready"' in out.get(kind, '') and kind not in direct:
-                direct[kind] = way_to_display(before, shown[kind])
+                direct[kind] = copies(way_to_display(before, shown[kind]))
                 if not direct[kind][0]:
                     guest(WINDOWS, 30)
                 drive.save(f'proton-{kind}')
@@ -146,7 +161,7 @@ def start(root, pieces, way_to_display):
     # `told` is Direct3D 12's: the answers of an AMD APU on Windows, with which a game gets its depth buffer and copies none of its buffers
     memory = {key: told.get(key) for key in ('uma', 'coherent', 'depth_buffer', 'buffer_copies', 'wrong')}
     seen['proton_no_copies'] = ended('d3d12') and memory == {'uma': 1, 'coherent': 0, 'depth_buffer': True, 'buffer_copies': 0, 'wrong': 0}, memory
-    # the same build gives both answers: the window's picture is often 3840x2161, which the display can't take (runs tg-cand1 to 3)
-    seen['proton_display'] = None, ways
+    # with a display KWin has no setting for: the scale it picks must give the game's window exactly the display's size (core/dev/dev_gpu_edid.inc)
+    seen['proton_display'] = all(way[0] for way in direct.values()) and len(direct) == 2, ways
     print(json.dumps({'proton': {'all': round(time.monotonic() - began_at, 1), **began}}), flush=True)
     return seen
