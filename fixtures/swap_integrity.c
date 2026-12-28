@@ -11,7 +11,7 @@
  * or other (corruption), with the first differing word.
  *
  * usage: swap_integrity run <seconds> <threads> <anon MiB> <swap dev[,swap dev], e.g. /dev/vdd> <zswap 0|1> [pageout_pct=12]     prints JSON lines, one `result`; exit 0 = no mismatch
- *        swap_integrity game <seconds> 1 <anon MiB> <swap dev[,swap dev]> <zswap 0|1>     what one thread of a game waits for its swapped memory: see game()
+ *        swap_integrity game <seconds> 1 <anon MiB> <swap dev[,swap dev]> <zswap 0|1> [busy]     what one thread of a game waits for its swapped memory: see game()
  *        swap_integrity fill <seconds> <threads> <anon MiB> <swap dev[,swap dev]> <zswap 0|1>     a program fills more than memory as fast as it can, again and again: see fill_rounds()
  *        an even number of threads; the first device is used first.  /dev/zram0,/dev/vdd is Bazzite's swap: a zram as big as the region, whose cold pages go on to the disk behind it
  * build: gcc -std=gnu11 -O2 -static -pthread -fno-pie -no-pie -o swap_integrity swap_integrity.c */
@@ -319,16 +319,54 @@ static void game_fill(uint64_t *w, uint64_t page)
  */
 #define PLACE 256
 #define OBJECT 8
-static int game(int secs, uint64_t mib)
+
+/* What a game computes on meanwhile, in memory it uses all the time: the game thread between two pages of its world, and four threads beside it.  No cache keeps the kernel's code and data for the
+ * next fault then. */
+#define BUSY_BYTES (16u << 20)
+#define BUSY_READS 1500
+static uint64_t *busy_memory(void)
+{
+	uint64_t *m = mmap(NULL, BUSY_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+
+	return m == MAP_FAILED ? NULL : m;
+}
+
+static uint64_t busy_work(uint64_t *m, uint64_t *s, unsigned reads)
+{
+	uint64_t sum = 0;
+
+	while (reads--) {
+		uint64_t *w = m + rnd(s) % (BUSY_BYTES / 8);
+
+		sum += *w;
+		*w = sum;
+	}
+	return sum;
+}
+
+static void *busy_thread(void *arg)
+{
+	uint64_t s = (uintptr_t)arg + 2, *m = busy_memory();
+
+	while (m && !g_stop)
+		busy_work(m, &s, 1 << 16);
+	return NULL;
+}
+
+static int game(int secs, uint64_t mib, int busy)
 {
 	const uint64_t n = mib * 1024 * 1024 / PAGE, places = n / PLACE;
 	uint64_t s = 1, place = 0, i, step, steps = 0, faults, major, bad = 0, touched = 0, back = 0, along = 0, used = 0;
-	uint64_t *world = mmap(NULL, n * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	uint64_t *world = mmap(NULL, n * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0), *hot = busy ? busy_memory() : NULL;
+	pthread_t beside[4];
 	double start = 0, waited = 0, longest = 0, start_run, run, seconds;
 	struct rusage a = { 0 }, b;
 
-	if (world == MAP_FAILED)
+	if (world == MAP_FAILED || (busy && !hot))
 		return 2;
+	for (i = 0; busy && i < 4; i++)
+		if (pthread_create(&beside[i], NULL, busy_thread, (void *)(uintptr_t)i))
+			return 2;
 	madvise(world, n * PAGE, MADV_NOHUGEPAGE);
 	for (i = 0; i < n; i++)
 		game_fill(world + i * (PAGE / 8), i);
@@ -357,6 +395,8 @@ static int game(int secs, uint64_t mib)
 
 			if (i < PLACE && object >> 63)
 				continue;
+			if (start && busy)
+				busy_work(hot, &s, BUSY_READS);
 			t = now();
 			if (i < PLACE && (object >> 61 & 3) == 0)
 				w[PAGE / 8 - 1] = at;
@@ -378,6 +418,9 @@ static int game(int secs, uint64_t mib)
 	back = vm("pswpin") - back;
 	along = vm("swap_ra") - along;
 	used = vm("swap_ra_hit") - used;
+	g_stop = 1;
+	for (i = 0; busy && i < 4; i++)
+		pthread_join(beside[i], NULL);
 	/* Then all of it in order, as a level is loaded: a word of each page. */
 	start_run = now();
 	for (i = 0; i < n; i++)
@@ -498,7 +541,7 @@ int main(int argc, char **argv)
 		}
 	}
 	if (!strcmp(argv[1], "game"))
-		return game(secs, mib);
+		return game(secs, mib, argc > 7 && !strcmp(argv[7], "busy"));
 	if (!strcmp(argv[1], "fill"))
 		return fill_rounds(secs, nt, mib);
 	g_pages_per_pair = mib * 1024 * 1024 / PAGE / (nt / 2);

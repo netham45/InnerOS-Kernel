@@ -6,7 +6,8 @@ their halves at random, rewrite them, and a part of the time write and ask for t
 data was, STALE (an older generation), or other corruption.  Why: Borderlands 4's first fault is a read at -0x18 of a NULL pointer and 12 ms later a call through a NULL function pointer, in a guest that had 5 GB of its memory in swap.
 
   si-zram  zram as big as the region (zstd), whose cold pages go on to the swap disk: 8 threads, SI_ZRAM_SECS seconds (default 90); every page right, and pages did go both ways
-  si-game  what one thread of a game waits for its swapped memory: a world of twice the RAM on zram, SI_GAME_SECS seconds (default 60); faults a second and the time they took
+  si-game  what one thread of a game waits for its swapped memory: a world of twice the RAM on zram, SI_GAME_SECS seconds (default 60); faults a second and the time they took; then the same while the game computes on other memory
+           between two pages and four threads do beside it, so that the kernel's code and data are in no cache when a fault comes
   si-fill  programs of 6 threads that fill twice the RAM as fast as they can, one after the other, SI_FILL_SECS seconds (default 60): none is killed, no page takes FILL_PAGE_MS
   si-run   {zswap 1, 0} x {4, 8 threads}; every run must verify (bad == 0), actually swap (pswpout and, with zswap, zswpout > 0) and the guest must not be OOM-killed
   si-soak  one long run (SI_SECS seconds, default 600, zswap 1, 8 threads, pageout 25 %)
@@ -89,10 +90,12 @@ def suite(q):
         q.check('si-zram-kernel-log-clean', not bad, bad[:12])
 
     def game():
-        row, out = q.probe('game', 'game', str(GAME_SECS), '1', str(q.args.ram_mib * 2), '/dev/zram0,/dev/vdd', '0', seconds=GAME_SECS + 300)
-        r = (events(out, 'game') or [None])[-1]
-        q.emit(dict(kind='swapint-game', status=row.get('status'), result=r))
-        q.check('si-game', row.get('status') == 0 and r is not None and r.get('ok') is True and r.get('pages_back', 0) > 1000, dict(status=row.get('status'), result=r, out=out[-500:]))
+        for busy in ([], ['busy']):
+            row, out = q.probe('-'.join(['game'] + busy), 'game', str(GAME_SECS), '1', str(q.args.ram_mib * 2), '/dev/zram0,/dev/vdd', '0', *busy, seconds=GAME_SECS + 300)
+            r = (events(out, 'game') or [None])[-1]
+            q.emit(dict(kind='swapint-game', busy=bool(busy), status=row.get('status'), result=r))
+            q.check('-'.join(['si-game'] + busy), row.get('status') == 0 and r is not None and r.get('ok') is True and r.get('pages_back', 0) > 1000,
+                    dict(status=row.get('status'), result=r, out=out[-500:]))
         bad = [line for line in q.logs('si-game-log').splitlines() if BAD_KERNEL.search(line)]
         q.check('si-game-kernel-log-clean', not bad, bad[:12])
 
