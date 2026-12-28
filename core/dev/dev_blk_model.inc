@@ -18,10 +18,14 @@
  * every kthread creation of the core waits for the window to end: host.c host_test_stall_remaining_ns), so the lease-holder paths that block on it are exercised as well.
  *
  * Sony's BFS (`blk_bfs=1`, every disk; replaces the latency options): what a host call costs is counted in 64 KiB blocks, whatever its byte count.
- *   - Every block read from the SSD is one command.  Commands finish through one stage that takes them one at a time (`blk_bfs_block_us=`, 300), after `blk_bfs_ssd_us=` (500)
- *     that overlap: a lone read takes 0.8 ms, the disk as a whole about 3300 blocks/s.
- *   - Read-ahead: a read that touches two or more blocks, or starts where the file's previous read ended, starts BLK_BFS_AHEAD more block commands.  Those blocks stay in
- *     Sony's cache (BLK_BFS_CACHE of them); what a read itself asked for does not (O_DIRECT).
+ *   - Every block read from the SSD is one command.  After `blk_bfs_ssd_us=` (550) that overlap, BLK_BFS_AT_ONCE commands run side by side: `blk_bfs_block_us=` (300) each,
+ *     `blk_bfs_next_us=` (120) for a block that follows the one before it in the same call or read-ahead.  The call takes `blk_bfs_copy_us=` (100) per block on top.
+ *   - Read-ahead: a read that starts where the file's previous read ended starts BLK_BFS_AHEAD more block commands.  Such a block stays in Sony's cache (BLK_BFS_CACHE of
+ *     them) until it is read; what a read itself asked for does not (O_DIRECT).
+ *   - These numbers are fitted to 56,000 single calls from two recordings of Borderlands 4 on the console: 1.0 ms for a lone 64 KiB, 1.3 for 256 KiB.  Only reads were recorded.
+ *     Long runs in order are rare in them, and there the model is too fast: from the third 256 KiB of a run on the console takes 1.0 to 1.2 ms, the model 0.5.  So it cannot
+ *     say what a larger read-ahead gains.
+ *     A written block holds all commands for `blk_bfs_block_us=`, about 3300 blocks/s, as before.
  *   - Block maps: each file holds the maps of two windows of 2^`blk_bfs_map_shift=` bytes (30).  A read or write outside them reads a map block through the volume's single
  *     map buffer, one at a time.
  *   - Writes stay in the buffer cache (the caller does not wait) but their blocks take their turns in the serial stage; a write that does not cover a block reads it first.
@@ -32,11 +36,12 @@ extern void host_test_stall_arm(int on) __attribute__((weak));
 
 #define BLK_BFS_PARTS 1024u
 #define BLK_BFS_CACHE 256u
-#define BLK_BFS_AHEAD 3u
+#define BLK_BFS_AHEAD 5u
+#define BLK_BFS_AT_ONCE 3u
 
 static struct {
     u32 lock;
-    u64 stage_free, map_free;           /* ns at which the serial stage / the map buffer is free again */
+    u64 stage_free[BLK_BFS_AT_ONCE], map_free;      /* ns at which each command slot / the map buffer is free again */
     struct { u64 key, ra_end; u32 win[2]; } part[BLK_BFS_PARTS];
     struct { u64 key, ready; } cache[BLK_BFS_CACHE];
     u32 cache_next;
@@ -70,26 +75,45 @@ blk_bfs_sleep_until(u64 t)
         DK(pause_sbt)("blkbfs", (lkl_s64)(((t - now) << 32) / 1000000000ull), 0, 0);
 }
 
-/* One command through the serial stage, asked for now; returns when it is done. */
+/* One read command, asked for now, in the slot that is free first; returns when it is done. */
 static u64
 blk_bfs_command(u64 now, u64 block_ns, u64 ssd_ns)
 {
-    const u64 start = now + ssd_ns > blk_bfs.stage_free ? now + ssd_ns : blk_bfs.stage_free;
+    u64 *slot = &blk_bfs.stage_free[0];
 
-    blk_bfs.stage_free = start + block_ns;
-    return blk_bfs.stage_free;
+    for (u32 i = 1; i < BLK_BFS_AT_ONCE; i++)
+        if (blk_bfs.stage_free[i] < *slot)
+            slot = &blk_bfs.stage_free[i];
+    *slot = (now + ssd_ns > *slot ? now + ssd_ns : *slot) + block_ns;
+    return *slot;
+}
+
+/* One written block: it waits for every slot and holds them all. */
+static void
+blk_bfs_write_command(u64 now, u64 block_ns, u64 ssd_ns)
+{
+    u64 start = now + ssd_ns;
+
+    for (u32 i = 0; i < BLK_BFS_AT_ONCE; i++)
+        if (blk_bfs.stage_free[i] > start)
+            start = blk_bfs.stage_free[i];
+    for (u32 i = 0; i < BLK_BFS_AT_ONCE; i++)
+        blk_bfs.stage_free[i] = start + block_ns;
 }
 
 static void
 blk_bfs_model(int op, int unit, u32 part, u64 bytes, u64 off)
 {
     const u64 block_ns = lkl_core_user_option("blk_bfs_block_us", 300) * 1000ull;
-    const u64 ssd_ns = lkl_core_user_option("blk_bfs_ssd_us", 500) * 1000ull;
+    const u64 next_ns = lkl_core_user_option("blk_bfs_next_us", 120) * 1000ull;
+    const u64 copy_ns = lkl_core_user_option("blk_bfs_copy_us", 100) * 1000ull;
+    const u64 ssd_ns = lkl_core_user_option("blk_bfs_ssd_us", 550) * 1000ull;
     const u32 shift = (u32)lkl_core_user_option("blk_bfs_map_shift", 30);
     const u64 key = (u64)(u32)(unit + 1) << 56 | (u64)part << 40;
     const u64 b0 = off / DEV_BLK_BFS_BLOCK_BYTES, b1 = (off + bytes - 1) / DEV_BLK_BFS_BLOCK_BYTES;
     const u32 win = (u32)(off >> shift) + 1;
     u64 now, done = 0, map_done = 0, reading = 0;
+    int run = 0;                        /* the block before this one went to the SSD too */
     u32 p;
 
     if (op == FILE_OP_FSYNC || bytes == 0)
@@ -113,7 +137,7 @@ blk_bfs_model(int op, int unit, u32 part, u64 bytes, u64 off)
         blk_bfs.part[p].win[0] = win;
     }
     if (op == FILE_OP_READ) {
-        const int ahead = b1 != b0 || (off == blk_bfs.part[p].ra_end && off != 0);
+        const int ahead = off == blk_bfs.part[p].ra_end && off != 0;
 
         done = map_done;
         reading = b1 - b0 + 1 + (ahead ? BLK_BFS_AHEAD : 0);
@@ -124,11 +148,16 @@ blk_bfs_model(int op, int unit, u32 part, u64 bytes, u64 off)
             u64 ready = 0;
 
             for (u32 i = 0; i < BLK_BFS_CACHE && ready == 0; i++)
-                if (blk_bfs.cache[i].key == (key | b))
+                if (blk_bfs.cache[i].key == (key | b)) {
                     ready = blk_bfs.cache[i].ready;
+                    blk_bfs.cache[i].key = 0;
+                }
             if (ready == 0) {
-                ready = blk_bfs_command(map_done != 0 ? map_done : now, block_ns, ssd_ns);
+                ready = blk_bfs_command(map_done != 0 ? map_done : now, run ? next_ns : block_ns, ssd_ns);
                 blk_bfs.stats.read_cmds++;
+                run = 1;
+            } else {
+                run = 0;
             }
             if (ready > done)
                 done = ready;
@@ -143,9 +172,11 @@ blk_bfs_model(int op, int unit, u32 part, u64 bytes, u64 off)
                     continue;
                 i = blk_bfs.cache_next++ % BLK_BFS_CACHE;
                 blk_bfs.cache[i].key = key | b;
-                blk_bfs.cache[i].ready = blk_bfs_command(now, block_ns, ssd_ns);
+                blk_bfs.cache[i].ready = blk_bfs_command(now, run ? next_ns : block_ns, ssd_ns);
                 blk_bfs.stats.ahead_cmds++;
+                run = 1;
             }
+        done = (done > now ? done : now) + (b1 - b0 + 1) * copy_ns;
         blk_bfs.part[p].ra_end = off + bytes;
     } else {
         done = map_done;
@@ -162,7 +193,7 @@ blk_bfs_model(int op, int unit, u32 part, u64 bytes, u64 off)
             for (u32 i = 0; i < BLK_BFS_CACHE; i++)
                 if (blk_bfs.cache[i].key == (key | b))
                     blk_bfs.cache[i].key = 0;
-            (void)blk_bfs_command(now, block_ns, ssd_ns);
+            blk_bfs_write_command(now, block_ns, ssd_ns);
             blk_bfs.stats.write_cmds++;
         }
     }
