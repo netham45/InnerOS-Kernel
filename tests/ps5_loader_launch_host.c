@@ -739,8 +739,8 @@ static uint64_t global_address(void)
 static phase2_router_global_t G(void) { phase2_router_global_t g; assert(!copy(global_address(), &g, sizeof(g), 0)); return g; }
 static phase3_module_state_t M(void) { phase3_module_state_t m; assert(!copy(G().state_address + MODULE_OFFSET, &m, sizeof(m), 0)); return m; }
 static uint64_t core_data(void) { const uint64_t image = M().image_address; return image + rd(image + CORE_DATA); }
-/* The app attached, booted Linux and was killed: its attachment stays, its process is gone. */
-static void session_killed(void)
+/* The app attached and booted Linux, and runs. */
+static uint64_t session_runs(void)
 {
   phase2_router_global_t g = G();
   phase3_module_state_t m = M();
@@ -751,7 +751,14 @@ static void session_killed(void)
   g.attached_proc = m.attached_proc = a.process_identity;
   g.attachment_count = 1;
   assert(!copy(g.clone_address, &a, sizeof(a), 1) && !copy(g.state_address, &g, sizeof(g), 1) && !copy(g.state_address + MODULE_OFFSET, &m, sizeof(m), 1));
+  wr(a.process_identity + F(KABI_OFFSET_PROC_P_SYSENT), a.clone_vector);
   wr32(core_data() + D_BOOTED, 1);
+  return a.process_identity;
+}
+/* The same, and it was killed: its attachment stays, its process is gone. */
+static void session_killed(void)
+{
+  (void)session_runs();
   proc_gone(9999);
 }
 /* The core in memory was built with another ID set, as after an update that changed it. */
@@ -945,6 +952,73 @@ static void tests(void)
   assert(kept_blocks() == 2);
 }
 
+/* 2026-12-27: the PC's log collector lost its connection in the middle of a game, connected again and reached the resident loader, which took the disks and the core from the running Linux. */
+static void app_killed(void) { proc_gone(9999); core_threads_gone(M().image_address); S->busy = 0; }
+static void linux_goes_on(const char *what, uint64_t app, uint64_t image, uint64_t vector)
+{
+  const phase2_router_global_t g = G();
+  if (disk_flag(2) != 3 || disk_flag(3) != 0x40003 || !runs(image) || M().image_address != image || g.attached_proc != app || g.attachment_count != 1 ||
+      rd(app + F(KABI_OFFSET_PROC_P_SYSENT)) != vector || kept_blocks() != 1 || saw("old-core-disk-taken") || saw("old-core-aside")) {
+    printf("FAIL %s: Linux lost something: disks %x %x, attachments %u, cores %u\n", what, disk_flag(2), disk_flag(3), g.attachment_count, kept_blocks());
+    exit(1);
+  }
+}
+static int connects_from_elsewhere(void)
+{
+  struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(LOADER_ACK_PORT), .sin_addr.s_addr = htonl(0x7f000002)};      /* not the address the manager uses */
+  const int fd = socket(AF_INET, SOCK_STREAM, 0), ok = !connect(fd, (struct sockaddr *)&to, sizeof(to));
+  close(fd);
+  return ok;
+}
+static void live_app_tests(void)
+{
+  uint64_t app, image, vector;
+
+  scenario("only this PS5 can start a core: the network does not reach the resident loader");
+  blob("new");
+  launch("first");
+  usleep(200000);
+  if (connects_from_elsewhere()) { printf("FAIL the loader takes a connection from the network as a launch\n"); exit(1); }
+  session_killed();
+  launch("the manager still reaches it");
+
+  for (unsigned i = 0; i < 4; ++i) {
+    static const char *const name[] = {"Linux runs, and the resident loader is told to launch", "Linux runs, and a new loader is told to launch",
+                                       "Linux runs, and the record of where its core is, is gone", "Linux runs, and its core's record is damaged"};
+    phase2_router_global_t whole;
+    scenario(name[i]);
+    blob("new");
+    launch("first");
+    app = session_runs();
+    vector = kalloc(0x1000, 1);                          /* the core gives the app a vector of its own (ps5_stage.c ctl_vec) */
+    wr(app + F(KABI_OFFSET_PROC_P_SYSENT), vector);
+    image = M().image_address;
+    disks_open();
+    S->busy = STUCK;                                     /* the core refuses to stop while its app is bound */
+    if (i) end_loader();
+    whole = G();
+    if (i == 2) assert(!rename(PHASE3_FW_LOCATOR_PATH, PHASE3_FW_LOCATOR_PATH ".saved"));
+    if (i == 3) { phase2_router_global_t g = whole; g.code_size += 0x1000; assert(!copy(g.state_address, &g, sizeof(g), 1)); }
+    const int status = step(loader_main, 0);
+    if (i == 2) assert(!rename(PHASE3_FW_LOCATOR_PATH ".saved", PHASE3_FW_LOCATOR_PATH));
+    if (i == 3) assert(!copy(whole.state_address, &whole, sizeof(whole), 1));
+    linux_goes_on(name[i], app, image, vector);
+    expect(name[i], status, 77);
+    app_killed();
+    launch("after Linux was closed");
+  }
+
+  scenario("the app hangs while it exits: a launch still ends with a running core");
+  blob("new");
+  launch("first");
+  app = session_runs();
+  wr32(app + F(KABI_OFFSET_PROC_P_FLAG), 0x2000);
+  disks_open();
+  S->busy = STUCK;
+  launch("beside it");
+  assert(saw("old-core-aside-done") && saw("old-core-disk-taken"));
+}
+
 static void old_core_tests(void)
 {
   uint64_t a, b, c;
@@ -1133,6 +1207,7 @@ int main(int argc, char **argv)
   phys = mmap(NULL, PHYS_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   assert(golden != MAP_FAILED && S != MAP_FAILED && phys != MAP_FAILED);
   tests();
+  live_app_tests();
   old_core_tests();
   sweep("first launch", before_first, (unsigned)atoi(argv[2]));
   sweep("relaunch", before_relaunch, (unsigned)atoi(argv[2]));

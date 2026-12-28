@@ -1,0 +1,148 @@
+--- a/loader_ack_channel1060.inc
++++ b/loader_ack_channel1060.inc
+@@ -54,7 +54,8 @@
+   return 0;
+ }
+ 
+-/* Listen, accept exactly one collector connection within the bound. */
++/* Listen, accept exactly one connection within the bound.  A connection is the order to launch, so it is taken from this PS5 only (127.0.0.1): the manager gives it, and passes the
++ * lines on to the PC's collector.  A resident loader listens while Linux runs; whoever reached it from the network ended the running session. */
+ static int loader_ack_open(void)
+ {
+   struct sockaddr_in address;
+@@ -68,7 +69,7 @@
+     return -1;
+   memset(&address, 0, sizeof(address));
+   address.sin_family = AF_INET;
+-  address.sin_addr.s_addr = htonl(INADDR_ANY);
++  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   address.sin_port = htons(LOADER_ACK_PORT);
+   setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+   if (bind(listener, (struct sockaddr *)&address, sizeof(address)) ||
+--- a/loader_old_cores1060.inc
++++ b/loader_old_cores1060.inc
+@@ -89,14 +89,6 @@
+   return 0;
+ }
+ 
+-static int old_core_kproc(uint64_t proc)
+-{
+-  char comm[4] = {0};
+-  uint32_t flag = 0;
+-  return !kernel_copyout(proc + p3_fw_value(PS5_FW_KABI_OFFSET_PROC_P_COMM), comm, 4) && !memcmp(comm, "lkl", 4) &&
+-         !kernel_copyout(proc + p3_fw_value(PS5_FW_KABI_OFFSET_PROC_P_FLAG), &flag, 4) && (flag & p3_fw_value(PS5_FW_HELPERS_KPROC_P_FLAG_REQUIRED_MASK));
+-}
+-
+ /* Written down before the new core exists: every "lkl" process that no earlier core left aside owns is this core's. */
+ static void old_core_record(int client, uint64_t global_address)
+ {
+@@ -112,7 +104,7 @@
+   for (unsigned hops = 0; walk; ++hops) {
+     if (hops == 8192)
+       goto lost;
+-    if (old_core_kproc(walk)) {
++    if (p3_core_kproc(walk)) {
+       const old_core_proc_t p = {walk, old_pid(walk)};
+       int known = 0;
+       for (unsigned i = 0; i < r.count; ++i)
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -481,7 +481,7 @@
+  * A previous run may have left the module anywhere: quarantined, still attached (its process was killed), or between two states.  What makes it usable again is that
+  * nothing is inside it and nobody is attached to it, so that is what is waited for, and then the record is put in the state the re-init starts from.  FINALIZING (a FINI
+  * whose answer the last loader could not use) becomes ACTIVE: the core's FINI may be asked again at any point, and a finished one answers ENXIO.  A module that
+- * never got to ACTIVE never ran a core operation (the router admits none), so it counts as PREPARED.  0 = usable, else what is not: 1 records unreadable, 2 a thread is
++ * never got to ACTIVE never ran a core operation (the router admits none), so it counts as PREPARED.  An app that lives never gets here (main, p3_living_app): what is waited for is one that exits.  0 = usable, else what is not: 1 records unreadable, 2 a thread is
+  * still inside the core, 5 records not writable, 6 process list unreadable, 7 module state unknown.
+  */
+ #define REOPEN_INFLIGHT_MS 5000u
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -903,6 +903,56 @@
+  * (ps5_cfi_route.h accepts its own stub), and each core answers only for the threads, sockets and controller process it knows.  What the old core was doing is reported first: if the
+  * new core does not come up, this is what is left to find out why.  0 = the failure is not the old core's, or this process is still on a core's vector and only another one can go on.
+  */
++static int p3_core_kproc(uint64_t proc)
++{
++  char comm[4] = {0};
++  uint32_t flag = 0;
++  return !kernel_copyout(proc + p3_fw_value(PS5_FW_KABI_OFFSET_PROC_P_COMM), comm, 4) && !memcmp(comm, "lkl", 4) &&
++         !kernel_copyout(proc + p3_fw_value(PS5_FW_KABI_OFFSET_PROC_P_FLAG), &flag, 4) && (flag & p3_fw_value(PS5_FW_HELPERS_KPROC_P_FLAG_REQUIRED_MASK));
++}
++
++#ifdef PHASE3_REINIT
++/*
++ * The app that runs Linux in an installed core, 0 = none.  Its core and its disks are never touched: a launch that finds one ends (status 77).  An app that exits (P_WEXIT) is none: its core's exit
++ * handler runs then, and a core that hangs there is what p3_set_core_aside is for.  The app is the process the core's record names; without a usable record (none, unreadable, damaged) it is any process
++ * whose syscall vector is not the kernel's own while a core's kernel process exists.  Linux programs carry such a vector too, but they are children of that kernel process.
++ * A process list that cannot be read counts as an app.
++ */
++#define P3_PROC_EXITS 0x2000u            /* P_WEXIT, set by exit1 before the exit handlers (core/vec/vec_internal.h) */
++static uint64_t p3_living_app(const phase2_locator_t *locator)
++{
++  const uint64_t self = kernel_get_proc(getpid());
++  phase2_router_global_t g;
++  phase3_module_state_t m;
++  uint64_t walk = 0, named = 0, found = 0;
++  int record = 0, core = 0;
++  if (locator->global_address && !kernel_copyout(locator->global_address, &g, sizeof(g)) && !phase2_global_validate(&g) &&
++      !kernel_copyout(g.state_address + PHASE3_MODULE_OFFSET, &m, sizeof(m))) {
++    record = 1;
++    named = g.attached_proc ? g.attached_proc : m.attached_proc;
++    if (!named)
++      return 0;
++  }
++  if (kernel_copyout(KERNEL_ADDRESS_ALLPROC, &walk, 8))
++    return ~0ULL;
++  for (unsigned hops = 0; walk; ++hops) {
++    uint64_t vector = 0, parent = 0;
++    uint32_t flag = 0;
++    if (hops == 8192 || kernel_copyout(walk + g_fw1060_profile.proc_p_sysent_offset, &vector, 8) ||
++        kernel_copyout(walk + p3_fw_value(PS5_FW_KABI_OFFSET_PROC_P_FLAG), &flag, 4) ||
++        kernel_copyout(walk + p3_fw_value(PS5_FW_INLINE_STRUCT_PROC_P_PPTR), &parent, 8))
++      return ~0ULL;
++    if (p3_core_kproc(walk))
++      core = 1;
++    else if ((record ? walk == named : walk != self) && !(flag & P3_PROC_EXITS) && vector && vector < (uint64_t)KERNEL_ADDRESS_TEXT_BASE && !(parent && p3_core_kproc(parent)))
++      found = walk;
++    if (kernel_copyout(walk, &walk, 8))
++      return ~0ULL;
++  }
++  return record || core ? found : 0;
++}
++#endif
++
+ /* The Linux disks belong to the new core.  An old core that is still there writes them through the descriptors of its kernel process "lkl", and the kernel looks at the file's
+  * FWRITE flag on every write (kern_pwritev -> fget_write; EBADF without it): with the flag gone nothing it still has to write reaches a disk, as after a power cut.  A write already past
+  * that check holds a reference to the file and is waited for.  The app of the new session opens the disks itself and gets files of its own.  Nothing is freed or closed here. */
+@@ -916,10 +966,9 @@
+   if(kernel_copyout(KERNEL_ADDRESS_ALLPROC,&walk,8)){LOADER_MARK("old-core-disks-unreadable",0,0);return;}
+   /* every flag first: no disk goes on being written while another one is waited for */
+   for(unsigned hops=0;walk&&hops<8192;++hops){
+-    uint64_t fdp=0,fdt=0;uint32_t flag=0,files=0;char comm[4]={0};
+-    if(!kernel_copyout(walk+V(KABI_OFFSET_PROC_P_COMM),comm,4)&&!memcmp(comm,"lkl",4)&&
+-       !kernel_copyout(walk+V(KABI_OFFSET_PROC_P_FLAG),&flag,4)&&(flag&V(HELPERS_KPROC_P_FLAG_REQUIRED_MASK))){
+-      LOADER_MARK("old-core-disks",walk,flag);
++    uint64_t fdp=0,fdt=0;uint32_t files=0;
++    if(p3_core_kproc(walk)){
++      LOADER_MARK("old-core-disks",walk,0);
+       if(kernel_copyout(walk+V(PS5_OFF_NP_PROC_P_FD),&fdp,8)||!fdp||kernel_copyout(fdp,&fdt,8)||!fdt||kernel_copyout(fdt,&files,4))
+         LOADER_MARK("old-core-disks-unreadable",walk,fdp);
+       for(uint32_t fd=0;fd<files&&fd<4096;++fd){
+@@ -1088,6 +1137,16 @@
+     if (found < 0) LOADER_MARK("locator-unreadable", errno, 0);
+     if (found <= 0) { cave=0;memset(&locator,0,sizeof(locator)); }
+   }
++#ifdef PHASE3_REINIT
++  /* The user may have just closed it, so it gets the time to go. */
++  for(unsigned tries=1;;++tries){
++    const uint64_t app=p3_living_app(&locator);
++    if(!app)break;
++    if(tries>REOPEN_EXIT_TRIES){LOADER_MARK("app-still-runs",app,locator.global_address);status=77;goto report;}
++    LOADER_MARK("reinit-fini-wait",tries,REOPEN_EXIT_TRIES);
++    rp_pause(NULL,1000);
++  }
++#endif
+   if(memcmp(&locator,&(phase2_locator_t){0},sizeof(locator))){
+     /* A retained module is reusable; no pre-resume allocations are required. */
+     if (kernel_copyout(locator.global_address,&g,sizeof(g)) ||

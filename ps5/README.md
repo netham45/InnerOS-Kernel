@@ -48,8 +48,9 @@ earlier captured loader records.
 
 TCP 9645 starts with the manager's early `ps5log`; 9640 and authenticated
 `/ws/logs?from=0` become available after manager HTTP startup; 9634 is owned
-by the manager only when its PC-collector option is enabled outside loader
-steps, or by the loader during a step; 9530 opens with the compositor and
+by the manager when its PC-collector option is enabled. The loader listens on
+the same port on 127.0.0.1 only, so a PC never reaches it and can't start or
+end a core; the manager passes its lines on. 9530 opens with the compositor and
 allows an additional PC alongside the manager. Outputs are `logs-9645.log`,
 `manager-ws.log` (and filtered `pf.log`), `loader-ack-9634.log`, and
 `logs-9530.log`, respectively. All reconnect; the WebSocket replays from
