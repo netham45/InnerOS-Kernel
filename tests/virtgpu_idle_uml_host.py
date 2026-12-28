@@ -3,11 +3,10 @@
 driver's own file and this repo's reclaim, swap and page-fault code (mm/), programs that use their memory and programs that do not, swap, and a kernel that grows after
 the game has taken all it could (tests/virtgpu_idle_uml/).
 
-Usage: tests/virtgpu_idle_uml_host.py --source LINUX_TREE --work DIR [--jobs N] [--only BOOT] [--kernel DIR]
+Usage: tests/virtgpu_idle_uml_host.py --source LINUX_TREE --work DIR [--jobs N] [--kernel DIR]
   LINUX_TREE  an extracted copy of the pinned upstream commit (kernel/.upstream), e.g. `git -C vendor/lkl archive <pin> | tar x -C DIR`; files are added to it.
   --kernel    another version of this repo's kernel/ directory, to compare with
-Two boots: `all` parts but the last, and `files`, a game that comes back to its files.
-Exit status 0 = every check passed.  About seven minutes after the build, 1 GiB of memory, no VM.
+Exit status 0 = every check passed.  About three minutes after the build, 1 GiB of memory, no VM.
 """
 import argparse, os, re, subprocess, sys
 from pathlib import Path
@@ -16,14 +15,11 @@ import swap_reclaim_uml_host
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ('virtgpu_gtt_idle.c', 'virtgpu_gtt_idle.h', 'virtgpu_gtt_policy.h')
-ZRAM = ['drivers/block/zram/' + n for n in ('Kconfig', 'zram_drv.c', 'zram_drv.h')]
-BOOTS = ('all', 'files')
 CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BINFMT_ELF=y', 'CONFIG_PROC_FS=y', 'CONFIG_SYSFS=y',
           'CONFIG_BLK_DEV_INITRD=y', 'CONFIG_FUTEX=y', 'CONFIG_POSIX_TIMERS=y', 'CONFIG_HIGH_RES_TIMERS=y', 'CONFIG_MULTIUSER=y', 'CONFIG_DEVTMPFS=y', 'CONFIG_SHMEM=y',
           'CONFIG_TMPFS=y', 'CONFIG_BLOCK=y', 'CONFIG_BLK_DEV=y', 'CONFIG_BLK_DEV_UBD=y', 'CONFIG_BLK_WBT=y', 'CONFIG_BLK_WBT_MQ=y', 'CONFIG_SWAP=y', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y',
           'CONFIG_CGROUPS=y', 'CONFIG_MEMCG=y', 'CONFIG_SYSCTL=y', 'CONFIG_PROC_SYSCTL=y', 'CONFIG_VIRTIO_UML=y', 'CONFIG_VIRTIO_BLK=y', 'CONFIG_ADVISE_SYSCALLS=y',
-          'CONFIG_VM_EVENT_COUNTERS=y', 'CONFIG_IDLE_PAGE_TRACKING=y', 'CONFIG_PAGE_IDLE_FLAG=y', 'CONFIG_DEBUG_KERNEL=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_KERNEL_STACK_ORDER=4',
-          'CONFIG_ZRAM=y', 'CONFIG_ZRAM_BACKEND_ZSTD=y', 'CONFIG_ZRAM_DEF_COMP_ZSTD=y', 'CONFIG_ZRAM_WRITEBACK=y', 'CONFIG_ZRAM_WRITEBACK_SWAP=y']
+          'CONFIG_VM_EVENT_COUNTERS=y', 'CONFIG_IDLE_PAGE_TRACKING=y', 'CONFIG_PAGE_IDLE_FLAG=y', 'CONFIG_DEBUG_KERNEL=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_KERNEL_STACK_ORDER=4']
 
 
 def put(path, text):
@@ -37,7 +33,6 @@ def main():
     ap.add_argument('--source', type=Path, required=True)
     ap.add_argument('--work', type=Path, required=True)
     ap.add_argument('--jobs', type=int, default=2)
-    ap.add_argument('--only', choices=BOOTS, help='one boot of them')
     ap.add_argument('--kernel', type=Path, default=ROOT / 'kernel')
     a = ap.parse_args()
     src, work = a.source.resolve(), a.work.resolve()
@@ -47,7 +42,7 @@ def main():
     for name in DRIVER:
         put(src / 'mm/virtgpu_idle_test' / name, (a.kernel / 'drivers/gpu/drm/virtio' / name).read_text())
     put(src / 'mm/virtgpu_idle_test/test.c', (ROOT / 'tests/virtgpu_idle_uml/test.c').read_text())
-    for name in swap_reclaim_uml_host.FILES + ZRAM:
+    for name in swap_reclaim_uml_host.FILES:
         put(src / name, (a.kernel / name).read_text())
     for name in ('cpu_acct.h', 'ext_user_mm.h'):
         put(src / 'arch/um/include/asm' / name, (ROOT / 'tests/swap_reclaim_uml/asm' / name).read_text())
@@ -97,16 +92,11 @@ def main():
     for name, mib in (('swap', 1024), ('file', 64), ('stream', 3072)):
         with open(work / name, 'wb') as f:
             f.truncate(mib << 20)
-    ok = True
-    for boot in BOOTS:
-        if a.only not in (None, boot):
-            continue
-        p = subprocess.run(['timeout', '400', str(out / 'linux'), 'mem=1024M', 'movablecore=704M', f'ubda={work}/swap', f'ubdb={work}/file', f'ubdc={work}/stream', 'con=null', 'con0=null,fd:1',
-                            'console=tty0', 'loglevel=5', 'panic=-1'] + [boot] * (boot != 'all'),
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)), text=True, errors='replace')
-        print(p.stdout)
-        ok &= 'DONE 0' in p.stdout and not re.search(r'FAIL|BUG|WARNING|Out of memory', p.stdout)
-    return 0 if ok else 1
+    p = subprocess.run(['timeout', '400', str(out / 'linux'), 'mem=1024M', 'movablecore=704M', f'ubda={work}/swap', f'ubdb={work}/file', f'ubdc={work}/stream', 'con=null', 'con0=null,fd:1',
+                        'console=tty0', 'loglevel=5', 'panic=-1'],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)), text=True, errors='replace')
+    print(p.stdout)
+    return 0 if 'DONE 0' in p.stdout and not re.search(r'FAIL|BUG|WARNING|Out of memory', p.stdout) else 1
 
 
 if __name__ == '__main__':

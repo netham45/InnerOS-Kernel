@@ -29,8 +29,6 @@ unsigned long lkl_reclaim_pages(unsigned long nr);
 #define LKL_COLD_GROUPS	1024
 #define LKL_COLD_EVEN	256
 extern u16 lkl_cold_weight[2][LKL_COLD_GROUPS];
-/* How much page cache gives compared to program pages, over all groups, by which of the two is missed more: LKL_COLD_EVEN as much, a 16th to 16 times that. */
-extern unsigned int lkl_file_share;
 
 #if IS_ENABLED(CONFIG_DRM_VIRTIO_GPU)
 /* Boot: the CMA area for the screen's buffers, at the start of the movable zone (virtgpu_contig.c). */

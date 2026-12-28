@@ -2521,32 +2521,20 @@ static void prepare_scan_control(pg_data_t *pgdat, struct scan_control *sc)
  * LKL: each memory cgroup has lists of its own, one kind for program pages and one for page cache, and they say nothing about each other.  Upstream takes the same share
  * of every group's, and more page cache than program pages: the desktop loses the code it ran seconds ago while another program keeps memory nobody touched for minutes.
  * Here a list is looked at as much as it has of the pages that went unused longest (virtgpu_gtt_idle.c measures it).  When that does not free enough (a priority below
- * DEF_PRIORITY - 8), all groups give the same share again.
- *
- * How much is page cache and how much program pages follows from what comes back of each (lkl_file_share), at every priority but the last: with a game most is freed at
- * the low ones, and upstream's balance there took the files the game read again seconds later.  If nobody measures, it is upstream's way.
+ * DEF_PRIORITY - 8), or nobody measures, it is upstream's way.
  */
 u16 lkl_cold_weight[2][LKL_COLD_GROUPS];
-unsigned int lkl_file_share = LKL_COLD_EVEN;
 
-static bool lkl_measured(struct scan_control *sc)
+static bool lkl_by_age(struct scan_control *sc)
 {
-	return !cgroup_reclaim(sc) && sc->priority && READ_ONCE(lkl_cold_weight[0][0]);
+	return !cgroup_reclaim(sc) && sc->priority >= DEF_PRIORITY - 8 && READ_ONCE(lkl_cold_weight[0][0]);
 }
 
-static unsigned long lkl_scan_measured(unsigned long scan, struct mem_cgroup *memcg, bool file, struct scan_control *sc)
+static unsigned long lkl_scan_by_age(unsigned long scan, struct mem_cgroup *memcg, bool file, struct scan_control *sc)
 {
-	const unsigned int id = memcg ? mem_cgroup_id(memcg) : 0, share = READ_ONCE(lkl_file_share);
+	unsigned int id = memcg ? mem_cgroup_id(memcg) : 0;
 
-	if (!lkl_measured(sc))
-		return scan;
-	if (sc->priority >= DEF_PRIORITY - 8)
-		scan = scan * READ_ONCE(lkl_cold_weight[file][id < LKL_COLD_GROUPS ? id : 0]) / LKL_COLD_EVEN;
-	if (file && share < LKL_COLD_EVEN)
-		scan = scan * share / LKL_COLD_EVEN;
-	else if (!file && share > LKL_COLD_EVEN)
-		scan = scan * LKL_COLD_EVEN / share;
-	return scan;
+	return lkl_by_age(sc) ? scan * READ_ONCE(lkl_cold_weight[file][id < LKL_COLD_GROUPS ? id : 0]) / LKL_COLD_EVEN : scan;
 }
 
 /*
@@ -2597,8 +2585,8 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 		goto out;
 	}
 
-	/* LKL: how much of each kind is measured */
-	if (lkl_measured(sc)) {
+	/* LKL: how much of each kind is in the weights */
+	if (lkl_by_age(sc)) {
 		scan_balance = SCAN_EQUAL;
 		goto out;
 	}
@@ -2718,7 +2706,7 @@ out:
 			scan = lruvec_size;
 		}
 
-		scan = lkl_scan_measured(scan, memcg, file, sc) >> sc->priority;
+		scan = lkl_scan_by_age(scan, memcg, file, sc) >> sc->priority;
 
 		/*
 		 * If the cgroup's already been deleted, make sure to

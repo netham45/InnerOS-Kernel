@@ -10,9 +10,6 @@
  *  7. What went to swap comes back 64 KiB per read, in whatever order it is used.
  *  8. Programs use more memory than there is, all the time.  One that wakes every 10 ms never waits for the disk, and a small one with a realtime thread loses nothing,
  *     although it does not touch its memory at all.
- * In a boot of its own ("files"), with zram as Bazzite has it:
- *  9. What Borderlands 4 did on the console: memory is full of GPU buffers, program memory and zram, and the game comes back to its files after seconds.  They stay, and
- *     memory nobody used for longer goes.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -393,122 +390,7 @@ static void at_once(void)
 	end(still);
 }
 
-/* The console's 11.5 GiB with 6.2 GiB of GPU buffers, 9 GiB of program memory, 1.1 of them in use all the time, and 0.5 GiB of page cache: a twelfth of each */
-#define FILES_GPU 480l		/* MiB, and 4 more every 10 s */
-#define FILES_ZRAM 640l
-#define FILES_IDLE 300l		/* programs in the background */
-#define FILES_ALWAYS 96l	/* what the game uses all the time */
-#define PLACES 1024		/* of the game's world: each has PLACE_PAGES of program memory and a piece of a file */
-#define PLACE_PAGES 64
-#define PIECE (512l << 10)
-#define MOVES 6			/* places it comes to in a step, the last left ones the most likely */
-#define NEW_EVERY 3		/* steps: it reads a piece it never read before.  So most of what is reclaimed comes back: on the console four pages in five */
-#define FILES_WARM 300
-#define FILES_STEPS 1500
-#define FILES_STEP_S 0.1
-
-static uint64_t draw(uint64_t *s)
-{
-	*s ^= *s << 13;
-	*s ^= *s >> 7;
-	return *s ^= *s << 17;
-}
-
-/* Compresses to a third or so, as the game's memory does. */
-static uint64_t *memory(long mib)
-{
-	uint64_t *m = mmap(NULL, mib * MIB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), s = mib;
-
-	for (long i = 0; i < mib * 256; i++) {
-		for (int w = 1; w < 160; w++)
-			m[i * 512 + w] = draw(&s);
-		m[i * 512] = i;
-	}
-	return m;
-}
-
-static void files(void)
-{
-	static char piece[PIECE];
-	static int order[PLACES];	/* the place it was at last comes first */
-	const int fd = open("/dev/ubdc", O_RDONLY);
-	long refaults = 0, stolen = 0, back = 0, reads = 0, disk = 0, written = 0, swapped = 0, fresh = PLACES, cache = 0, anon = 0;
-	double start = 0, waited = 0, longest = 0, late = 0;
-	uint64_t *idle, *always, *world, s = 88172645463325252ull;
-
-	idle = memory(FILES_IDLE);
-	CHECK(command("take %ld", FILES_GPU) == 0, "no room");
-	always = memory(FILES_ALWAYS);
-	world = memory(PLACES * PLACE_PAGES / 256);
-	for (int i = 0; i < PLACES; i++)
-		order[i] = i;
-
-	for (int step = -FILES_WARM; step < FILES_STEPS; step++) {
-		double t = now(), took;
-
-		if (step == 0 || step == -FILES_WARM) {
-			start = t;
-			waited = longest = late = 0;
-			refaults = number("/proc/vmstat", "\nworkingset_refault_file ", 0);
-			stolen = number("/proc/vmstat", "\npgsteal_file ", 0);
-			swapped = number("/proc/vmstat", "\npgsteal_anon ", 0);
-			back = number("/proc/vmstat", "\npswpin ", 0);
-			reads = number("/sys/block/ubdc/stat", "", 2);
-			disk = number("/sys/block/ubda/stat", "", 0);
-			written = number("/sys/block/ubda/stat", "", 6);
-			cache = anon = 0;
-		}
-		if (step % 100 == 0)
-			CHECK(command("take %ld", 4) == 0, "no room");
-		for (long i = step & 3; i < FILES_ALWAYS * 256; i += 4)
-			sh->bad += always[i * 512] != (uint64_t)i;
-		for (int move = 0; move < MOVES; move++) {
-			/* the nth last place with a probability of 1/n */
-			int n = 0, at;
-			uint64_t r = draw(&s);
-
-			while (n < 10 && (double)(r >> 32) / 4294967296.0 > (n + 1) / 10.0)
-				n++;
-			n = (1 << n) - 1 + (int)((r & 0xffffffff) % (1u << n));
-			n = n < PLACES ? n : PLACES - 1;
-			at = order[n];
-			memmove(order + 1, order, n * sizeof(order[0]));
-			order[0] = at;
-			CHECK(pread(fd, piece, PIECE, at * PIECE) == PIECE, "read");
-			for (long i = at * PLACE_PAGES; i < (at + 1) * PLACE_PAGES; i++)
-				sh->bad += world[i * 512] != (uint64_t)i;
-		}
-		if (step % NEW_EVERY == 0)
-			CHECK(pread(fd, piece, PIECE, fresh++ * PIECE) == PIECE, "read");
-		took = now() - t;
-		cache += meminfo("Active(file):") + meminfo("Inactive(file):");
-		anon += meminfo("AnonPages:");
-		waited += took;
-		longest = took > longest ? took : longest;
-		t = start + (step < 0 ? step + FILES_WARM + 1 : step + 1) * FILES_STEP_S - now();
-		if (t > 0)
-			usleep(t * 1e6);
-		else if (-t > late)
-			late = -t;
-	}
-	refaults = number("/proc/vmstat", "\nworkingset_refault_file ", 0) - refaults;
-	stolen = number("/proc/vmstat", "\npgsteal_file ", 0) - stolen;
-	swapped = number("/proc/vmstat", "\npgsteal_anon ", 0) - swapped;
-	back = number("/proc/vmstat", "\npswpin ", 0) - back;
-	reads = (number("/sys/block/ubdc/stat", "", 2) - reads) / 2048;
-	disk = number("/sys/block/ubda/stat", "", 0) - disk;
-	written = (number("/sys/block/ubda/stat", "", 6) - written) / 2048;
-	printf("RESULT files: s=%.0f refaulted=%ld reclaimed=%ld file_mib_read=%ld of %ld | swapped_out=%ld swapped_in=%ld swap_disk_reads=%ld swap_disk_mib_written=%ld | busy_ms_per_step=%.1f longest=%.0f late=%.0f | cache=%ld anon=%ld zram=%ld free=%ld\n",
-	       now() - start, refaults, stolen, reads, (FILES_STEPS * MOVES + FILES_STEPS / NEW_EVERY) * PIECE / MIB, swapped, back, disk, written, waited * 1000 / FILES_STEPS, longest * 1000, late * 1000,
-	       cache / FILES_STEPS, anon / FILES_STEPS, number("/sys/block/zram0/mm_stat", "", 2) >> 20, meminfo("MemFree:"));
-	CHECK(refaults < 310000, "%ld pages of files were read again", refaults);	/* 260,000 to 273,000; by age alone 358,000 to 380,000 */
-	CHECK(sh->bad == 0, "%ld pages wrong", sh->bad);
-	for (long i = 0; i < FILES_IDLE * 256; i++)
-		sh->bad += idle[i * 512] != (uint64_t)i;
-	CHECK(sh->bad == 0, "%ld idle pages wrong", sh->bad);
-}
-
-static void swap_on(const char *dev, int flags)
+static void swap_on(const char *dev)
 {
 	static char page[PAGE];
 	uint32_t *h = (uint32_t *)(page + 1024);
@@ -520,7 +402,7 @@ static void swap_on(const char *dev, int flags)
 	memcpy(page + PAGE - 10, "SWAPSPACE2", 10);
 	CHECK(fd >= 0 && pwrite(fd, page, PAGE, 0) == (ssize_t)PAGE && fsync(fd) == 0, "swap");
 	close(fd);
-	CHECK(swapon(dev, flags) == 0, "swapon");
+	CHECK(swapon(dev, 0) == 0, "swapon");
 }
 
 int main(int argc, char **argv)
@@ -535,24 +417,12 @@ int main(int argc, char **argv)
 	CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0 && mount("dev", "/dev", "devtmpfs", 0, NULL) == 0, "mount");
 	mlockall(MCL_CURRENT);
 	sh = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	swap_on("/dev/ubda", 0);
+	swap_on("/dev/ubda");
 	mkdir("/cg", 0755);
 	mkdir("/sys", 0755);
 	CHECK(mount("sys", "/sys", "sysfs", 0, NULL) == 0, "sysfs");
 	CHECK(mount("cg", "/cg", "cgroup2", 0, NULL) == 0, "cgroup2");
 	put("/cg/cgroup.subtree_control", "+memory", 0);
-	if (argc > 1 && !strcmp(argv[1], "files")) {
-		put("/sys/block/zram0/comp_algorithm", "zstd", 0);
-		put("/sys/block/zram0/disksize", "%ld", FILES_ZRAM * MIB);
-		swap_on("/dev/zram0", SWAP_FLAG_PREFER | 100);
-		put("/proc/sys/vm/swappiness", "%ld", 180);
-		put("/proc/sys/vm/page-cluster", "%ld", 0);
-		put("/proc/sys/vm/watermark_boost_factor", "%ld", 0);
-		put("/proc/sys/vm/watermark_scale_factor", "%ld", 125);
-		files();
-		printf("DONE %d\n", fails);
-		reboot(RB_POWER_OFF);
-	}
 	if (argc > 1 && !strcmp(argv[1], "at_once")) {		/* the last part alone */
 		at_once();
 		printf("DONE %d\n", fails);

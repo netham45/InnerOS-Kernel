@@ -12,7 +12,6 @@
  * What was read ahead for it is in use until it is read.
  *
  * The same looks say whose pages go when room is made, and of which kind: those that went unused longest (vgtt_cold_weight, mm/vmscan.c).
- * How much of each kind goes also depends on what comes back (vgtt_file_share).
  */
 #ifdef __KERNEL__
 #include <linux/errno.h>
@@ -80,33 +79,6 @@ static inline unsigned int vgtt_cold_weight(unsigned int cold, unsigned int n, u
 	u64 weight = !all_cold ? even : n ? (u64)even * cold * all / ((u64)all_cold * n) : 0;
 
 	return !weight ? 1 : weight < 16 * even ? weight : 16 * even;
-}
-
-/* What came back is forgotten in 8 s: @sum of what is counted at every VGTT_IDLE_TICK, @new since the last. */
-static inline unsigned long vgtt_lately(unsigned long sum, unsigned long new)
-{
-	return sum - sum / 32 + new;
-}
-
-/*
- * Ages say who used what last, not who will miss it: page cache read once is cold at once, and a game that comes back to its files every few seconds reads them from the
- * disk each time, beside program memory nobody used for a minute.  In Borderlands 4 0.5 GB of page cache was replaced every 7 s and four pages in five were read again,
- * 1.6 GB of program memory every 65 s.  So reclaim learns which kind it takes too much of.
- *
- * Came back soon (workingset_refault: more memory would have kept it) @file of the @nfile pages of page cache and @anon of the @nanon program pages: the kind that loses
- * more for each page it has gives less, until both lose the same.  Then no page is worth more in the other kind.
- * Returns the new @share, how much page cache gives compared to VGTT_SHARE_EVEN; it changes by a 16th at most, four times a second.  Next to nothing came back: it stays.
- */
-#define VGTT_SHARE_EVEN	4096u
-
-static inline unsigned int vgtt_file_share(unsigned int share, u64 file, u64 nfile, u64 anon, u64 nanon)
-{
-	const u64 f = (file + nfile / 1024) * nanon, a = (anon + nanon / 1024) * nfile;
-
-	if (!(f + a))
-		return share;
-	share = share * (15 * (f + a) + 2 * a) / (16 * (f + a));
-	return share < VGTT_SHARE_EVEN / 16 ? VGTT_SHARE_EVEN / 16 : share > VGTT_SHARE_EVEN * 16 ? VGTT_SHARE_EVEN * 16 : share;
 }
 
 static inline unsigned int vgtt_idle_min_age(enum vgtt_class cls)
