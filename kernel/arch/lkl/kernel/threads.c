@@ -433,30 +433,13 @@ void lkl_sched_host_priority_apply(struct task_struct *p)
 					&p->thread.host_priority);
 }
 
-/*
- * Does @p, which goes to sleep now, wake ahead of the threads that compute?
- * A thread that loads files does if it sleeps for the disk, or for the answer
- * to a question it asked over a pipe right after a read, as Wine does after
- * each; and so does whoever gives such answers (fs/pipe.c).  They run for a
- * moment and the next read waits for them.  How much they may take together is
- * the host's to say (lkl_wake_first.h).
- */
-static bool lkl_wakes_first(struct task_struct *p)
-{
-	const bool awaited = p->thread.awaited;
-
-	p->thread.awaited = false;
-	return awaited || p->in_iowait ||
-	       (p->thread.answers_until && sched_clock() < p->thread.answers_until);
-}
-
 void lkl_thread_wait_blocked(struct task_struct *p, int pinned_cpu)
 {
 	struct lkl_sem *sem = task_thread_info(p)->sched_sem;
 	int kind = lkl_cpu_acct_entry_kind();
 	u16 key = p->thread.acct_key;
 
-	lkl_cpu_put_blocked(lkl_wakes_first(p));
+	lkl_cpu_put_blocked();
 	lkl_ops->sem_down(sem);
 #if defined(LKL_PF) && LKL_PF
 	lkl_pf_wait_sem(task_thread_info(p));
@@ -1651,9 +1634,6 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 #if defined(LKL_PF) && LKL_PF
 	p->thread.pf_seen_window = 0;
 #endif
-	p->thread.pipe_wrote = p->thread.pipe_read = NULL;
-	p->thread.read_file = p->thread.asks_reader = p->thread.awaited = false;
-	p->thread.answers_until = 0;
 	memset(p->thread.ext_user_window, 0, sizeof(p->thread.ext_user_window));
 	p->thread.ext_user_window_next = 0;
 #ifdef CONFIG_LKL_SMP

@@ -63,7 +63,7 @@ int lkl_cpu_try_get_borrowed(void);
  * @site is the caller credited for the reservation. */
 int lkl_cpu_get_task(unsigned long site);
 bool lkl_cpu_can_block(void);
-void lkl_cpu_put_blocked(bool wake_first);
+void lkl_cpu_put_blocked(void);
 int lkl_cpu_resume_detached(struct task_struct *p, int pinned_cpu);
 struct lkl_hostop_park {
 	struct task_struct *task;

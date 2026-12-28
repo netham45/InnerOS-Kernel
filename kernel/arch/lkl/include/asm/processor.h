@@ -90,11 +90,6 @@ struct thread_struct {
 	struct lkl_debugregs debugregs;
 	u64 fs_base;
 	u64 gs_base;
-	const void *pipe_wrote, *pipe_read;	/* the pipes this thread wrote to and read from last: compared, never followed (fs/pipe.c) */
-	bool read_file;		/* it has read a file since it last wrote to a pipe */
-	bool asks_reader;	/* what it wrote to a pipe last came right after a file read */
-	bool awaited;		/* its next sleep is for the answer to that */
-	u64 answers_until;	/* until then it is one that gives such answers (sched_clock()) */
 	u16 fs_sel, gs_sel;	/* Linux-visible selectors (0 = base-driven; 0x63 / 0x6b / 0x73 = TLS slot 0 / 1 / 2), see struct lkl_ext_user_regs */
 	u16 fs_nat, gs_nat;	/* the native selectors last handed to the register image for them (a different one in the next image is the program's own load) */
 	u8 fs_hint, gs_hint;	/* 1 + the TLS slot last loaded into %fs / %gs by the program (0 = none): set_thread_area maps a native index to it when the register has since been reloaded (stock Wine zeroes %fs after reading it) */
