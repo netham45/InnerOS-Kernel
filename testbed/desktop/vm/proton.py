@@ -149,7 +149,7 @@ def copies(way):
     if not first or not last:
         return False, f'{way[1]}; no counts from the core'
     shown, own = (last[key] - first[key] for key in ('sc_frames', 'sc_blob_binds'))
-    return way[0] and shown >= 10 and own == shown and not drawn, f"{way[1]}; of {shown} frames {own} were the game's own pictures" + (f', drawn anew: {drawn}' if drawn else '')
+    return way[1].startswith('direct') and shown >= 10 and own == shown and not drawn, f"{way[1]}; of {shown} frames {own} were the game's own pictures" + (f', drawn anew: {drawn}' if drawn else '')
 
 
 def start(root, pieces, way_to_display):
