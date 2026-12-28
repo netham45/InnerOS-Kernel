@@ -2716,6 +2716,9 @@ put_folios:
 
 	file_accessed(filp);
 	ra->prev_pos = last_pos;
+#ifdef CONFIG_LKL
+	current->thread.read_file = true;	/* lkl_wakes_first() */
+#endif
 	return already_read ? already_read : error;
 }
 EXPORT_SYMBOL_GPL(filemap_read);

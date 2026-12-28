@@ -51,11 +51,75 @@
 #include <machine/md_var.h>
 #include <machine/sysarch.h>
 #include <machine/fpu.h>
+#include <sys/sysctl.h>
 #include "lkl_loader.h"
 #include "lkl_host_backend.h"
+#include "lkl_wake_first.h"
 #include "lkl_pagealloc.h"
 #include "lkl_compat110.h"	/* stock FreeBSD 11.0 adapters, selected at compile time (nothing on 11.4 / 14.4) */
 #include "../../kernel/arch/lkl/include/uapi/asm/host_ops.h"
+
+#if LKL_CORE_TEST && __FreeBSD_version >= 1400000
+/*
+ * The console's CPU sharing (docs/PS5_GUEST_PRIORITY.md), for tests: ULE favours whoever slept, so waits that the console has don't show here.
+ * With kern.lkl_loader.console_sched=1 in the kernel's environment before the module is loaded, computing guest threads have one priority and take
+ * turns, a token holder is ahead of them and a woken thread is not; with 2, which can be set at any time, it is where lkl_wake_first() allows it.
+ * Also needed: kern.sched.preempt_thresh=223 (a better thread interrupts at once) and kern.sched.slice=1 (turns of 8 ms; the console's have 4).
+ * The levels are just above ULE's timeshare range, worse than FreeBSD's own kernel threads.
+ */
+#define CONSOLE_COMPUTE	PRI_MIN_TIMESHARE
+#define CONSOLE_WAKE	(PRI_MIN_TIMESHARE - 1)
+#define CONSOLE_RT	(PRI_MIN_TIMESHARE - 2)
+#define CONSOLE_HOLDER	(PRI_MIN_TIMESHARE - 3)
+SYSCTL_DECL(_kern_lkl_loader);
+static int console_sched;
+SYSCTL_INT(_kern_lkl_loader, OID_AUTO, console_sched, CTLFLAG_RWTUN,
+    &console_sched, 0, "Guest threads share CPUs as on the console (1), and woken ones go first (2)");
+static struct lkl_wake_line console_line[MAXCPU];
+static unsigned long long console_woke[4096];	/* by thread id: when it had a token again after it woke first */
+
+/* The sites are those of the kernel's host operation (host_ops.h); core/target/ps5/ps5_pri.c is the console's own. */
+static void
+native_sleep_pri(int site)
+{
+	struct thread *td = curthread;
+	unsigned long long *woke = &console_woke[td->td_tid % nitems(console_woke)], now, ran;
+
+	if ((td->td_proc->p_flag & P_SYSTEM) != 0)
+		return;
+	thread_lock(td);
+	if (site < 7) {
+		if (td->td_priority == CONSOLE_WAKE)
+			*woke = rdtsc();
+		if (td->td_lend_user_pri > CONSOLE_COMPUTE)
+			sched_lend_user_prio(td, CONSOLE_COMPUTE);
+		if (td->td_priority > CONSOLE_HOLDER)
+			sched_lend_prio(td, CONSOLE_HOLDER);
+		thread_unlock(td);
+		return;
+	}
+	if ((td->td_flags & TDF_BORROWING) == 0) {
+		thread_unlock(td);
+		return;
+	}
+	now = rdtsc();
+	ran = site >= 8 && *woke != 0 ? now - *woke : 0;
+	if (site >= 8)
+		*woke = 0;
+	if (site >= 8 && console_sched == 2 && td->td_user_pri == CONSOLE_COMPUTE &&
+	    lkl_wake_first(&console_line[PCPU_GET(cpuid)], now, ran, sched_runnable(), site == 8)) {
+		sched_lend_prio(td, CONSOLE_WAKE);
+		thread_unlock(td);
+		return;
+	}
+	sched_unlend_prio(td, PRI_MAX);
+	if (site == 7 && sched_runnable())
+		mi_switch(SW_INVOL | SWT_REMOTEPREEMPT | SW_PREEMPT);	/* a better thread in line runs; without one this thread goes on */
+	else
+		thread_unlock(td);
+}
+#endif
+
 /*
  * Guest priorities use the FreeBSD ULE timeshare class only: native
  * realtime (8..39) would outrank FreeBSD's own kernel workers (40..55).
@@ -126,6 +190,10 @@ native_guest_priority_apply(void *target, unsigned native_tid, int native_pid,
 		return (guest);
 	}
 	priority = native_guest_user_prio(guest);
+#if LKL_CORE_TEST && __FreeBSD_version >= 1400000
+	if (console_sched && guest <= 220)
+		priority = guest <= 101 ? CONSOLE_RT : CONSOLE_COMPUTE;
+#endif
 	if (guest > 220) {
 		/* Lending only improves priority.  Save the native ULE base
 		 * before a positive nice / idle change and restore it on exit. */
@@ -1315,6 +1383,10 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 	BIND(kern_readv, kern_readv);
 	/* v5 reserved slot: native-only, does not change the PS5 wire ABI. */
 	i->reserved[0] = (lkl_u64)(uintptr_t)native_guest_priority_apply;
+#if LKL_CORE_TEST && __FreeBSD_version >= 1400000
+	if (console_sched)
+		i->sleep_pri = native_sleep_pri;
+#endif
 	i->soupcall_set = native_soupcall_set;
 	i->soupcall_clear = native_soupcall_clear;
 	i->solisten_upcall_set = native_solisten_upcall_set;

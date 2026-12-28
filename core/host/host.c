@@ -553,6 +553,8 @@ lkl_host_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
         lkl_host_pri_apply = (unsigned int (*)(void *, lkl_u32, lkl_s32, struct lkl_host_priority *))(unsigned long)ki->reserved[0];
         lkl_host_pri_remote = 1;        /* the FreeBSD thunk resolves any endpoint's td with tdfind and pins it */
     }
+    if (ki->sleep_pri != NULL)
+        lkl_core_host_ops.sleep_pri = ki->sleep_pri;            /* test builds: the console's CPU sharing */
     host_cfg.kthread_pages = cfg != NULL ? cfg->kthread_pages : 0;
     host_cfg.flags = cfg != NULL ? cfg->flags : 0;
     host_cfg.one_cpu_plus1 = cfg != NULL ? cfg->one_cpu_plus1 : 0;

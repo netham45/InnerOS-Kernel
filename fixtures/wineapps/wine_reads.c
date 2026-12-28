@@ -1,10 +1,11 @@
 /*
  * wine_reads.c - how a Windows game reads its packages: one thread, overlapped reads of 256 KiB, one after another (Borderlands 4's IoService thread under
- * Proton).  Each read is a pread() and a request to wineserver (kernel/arch/lkl/include/asm/wine_post.h).
+ * Proton).  Each read is a pread() and a request to wineserver, which queues the completion if the file has a port.
  *
  *   wine_reads.exe FILE plain N    the game's way: no completion port, GetOverlappedResult() after each read
  *   wine_reads.exe FILE port N     the file belongs to a completion port that a second thread empties, up to 8 reads on their way
  *   wine_reads.exe FILE own N      the reading thread takes each completion itself
+ *   wine_reads.exe FILE told N     the reading thread tells a second one that the read is done, without asking wineserver: that one looks for the completion and does not wait for it
  *
  * FILE holds its own offsets: the 8 bytes at offset o are o.  Every read is checked, and every completion: its key, OVERLAPPED, size and order.  After every
  * 16th read the reader asks wineserver something whose answer it knows, so an answer that went to the wrong question shows.
@@ -19,6 +20,7 @@
 #define DEPTH 8
 #define KEY 0x77696f00u
 
+static volatile LONG told, looked;
 static struct piece { OVERLAPPED o; unsigned char *data; } ring[DEPTH];
 static HANDLE port, room;
 static unsigned long long size;
@@ -56,14 +58,14 @@ static void check_data(const struct piece *p, int n)
         }
 }
 
-static int take(int n)
+static int take(int n, DWORD wait)
 {
     struct piece *p = &ring[n % DEPTH];
     ULONG_PTR key = 0;
     OVERLAPPED *o = NULL;
     DWORD got = 0;
 
-    if (!GetQueuedCompletionStatus(port, &got, &key, &o, 20000))
+    if (!GetQueuedCompletionStatus(port, &got, &key, &o, wait))
         return wrong("completion", n);
     if (key != KEY || o != &p->o || got != PIECE)
         return wrong("completion's contents", n);
@@ -75,10 +77,26 @@ static DWORD WINAPI consumer(void *arg)
     int n;
 
     (void)arg;
-    for (n = 0; n < reads && take(n); n++) {
+    for (n = 0; n < reads && take(n, 20000); n++) {
         check_data(&ring[n % DEPTH], n);
         ReleaseSemaphore(room, 1, NULL);
     }
+    return 0;
+}
+
+static DWORD WINAPI looker(void *arg)
+{
+    int n;
+
+    (void)arg;
+    for (n = 0; n < reads; n++) {
+        while (told <= n)
+            YieldProcessor();
+        if (!take(n, 0) && !take(n, 20000))
+            break;
+        InterlockedIncrement(&looked);
+    }
+    looked = reads;
     return 0;
 }
 
@@ -91,7 +109,7 @@ static int compare(const void *a, const void *b)
 
 int main(int argc, char **argv)
 {
-    int plain, own, n;
+    int plain, own, tells, n;
     HANDLE file, thread = NULL;
     LARGE_INTEGER length;
     double *us, sum = 0, start, whole;
@@ -101,6 +119,7 @@ int main(int argc, char **argv)
         return 2;
     plain = !strcmp(argv[2], "plain");
     own = !strcmp(argv[2], "own");
+    tells = !strcmp(argv[2], "told");
     reads = atoi(argv[3]);
     us = calloc(reads + 1, sizeof(*us));
     file = CreateFileA(argv[1], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
@@ -112,7 +131,9 @@ int main(int argc, char **argv)
     }
     if (!plain && !(port = CreateIoCompletionPort(file, NULL, KEY, 0)))
         return printf("no completion port: %lu\n", GetLastError()), 2;
-    if (!plain && !own) {
+    if (tells) {
+        thread = CreateThread(NULL, 0, looker, NULL, 0, NULL);
+    } else if (!plain && !own) {
         room = CreateSemaphoreA(NULL, DEPTH, DEPTH, NULL);
         thread = CreateThread(NULL, 0, consumer, NULL, 0, NULL);
     }
@@ -125,7 +146,7 @@ int main(int argc, char **argv)
         DWORD got = 0, flags = 0;
         double t;
 
-        if (thread)
+        if (room)
             WaitForSingleObject(room, INFINITE);
         memset(&p->o, 0, sizeof(p->o));
         p->o.Offset = (DWORD)at;
@@ -136,10 +157,15 @@ int main(int argc, char **argv)
         if (plain && (!GetOverlappedResult(file, &p->o, &got, TRUE) || got != PIECE))
             wrong("GetOverlappedResult", n);
         if (own)
-            take(n);
+            take(n, 20000);
+        if (tells) {
+            InterlockedIncrement(&told);
+            while (looked <= n)
+                YieldProcessor();
+        }
         us[n] = now_us() - t;
         sum += us[n];
-        if (!thread)
+        if (!room)
             check_data(p, n);
         if (n % 16 == 0 && (!SetHandleInformation(file, HANDLE_FLAG_INHERIT, n / 16 & 1) || !GetHandleInformation(file, &flags) ||
                             (flags & HANDLE_FLAG_INHERIT) != (DWORD)(n / 16 & 1)))

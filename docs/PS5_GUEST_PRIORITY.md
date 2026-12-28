@@ -86,6 +86,32 @@ policy ends. Positive nice is best effort because ULE can periodically
 recompute a thread's base from its native process's shared `p_nice`.
 The PS5 RR policy above is the product priority guarantee.
 
+### A woken thread goes ahead of computing ones (739)
+
+Guest threads share 740, and equals never interrupt each other: a thread that was asleep waited until a computing one stopped or its 4 ms turn
+ended, where Linux runs it at once. In the v0.1.365 trace of Borderlands 4 it took Xwayland (740) 221 us on average from its wake to running, one
+time in ten more than 617 us, and kwin (711) 10 us. The game's file reader asks wineserver one question per 256 KiB piece, which is two such
+wakes, and each disk read ends in one: in the load bursts of v0.1.367 the questions took 0.5 to 0.9 ms each, 2 to 4.6 ms while shaders were built,
+and 25 to 40 % of the reader's time.
+
+Threads that load files get past that line, whatever program they belong to (`lkl_wakes_first()`, `kernel/arch/lkl/kernel/threads.c`): those that wait
+for the disk (Linux's `in_iowait`), those that wait for the answer to a question they asked over a pipe right after a file read, as every program
+under Wine asks wineserver, and those that gave such an answer in the last 20 ms. `kernel/fs/pipe.c` sees the last two by what they do: who has read
+a file, written to one pipe and then sleeps in a read from another waits for an answer; who writes to that other pipe after reading from the first
+gives it. Any other thread wakes as an equal, as before.
+
+Such a thread, when it releases its token to sleep (`lkl_cpu_put_blocked`, `sleep_pri` site 8), lowers its 680 lend to 739 instead of ending it. It wakes
+at 739, is lent 680 again when it asks for a token, and runs user code at 740: the level lasts from the wake to the token, a few microseconds of
+running. It is worse than Sony's 700 and the guests' real-time 711..719. Only threads whose own priority is 740 get it.
+
+That happens only while a computing thread waits in the line of the CPU it goes to sleep on: with CPUs to spare a woken thread runs soon anyway, and
+interrupting another one only costs. Threads that sleep often could so keep a computing one waiting for ever. `lkl_wake_first()` (`core/include/lkl_wake_first.h`) therefore counts, for
+each CPU, how long such threads ran between waking first and sleeping again. While a computing thread waits in that CPU's line they may take half of
+every 8 ms; then they wake as equals at the end of the line. `tests/wake_first_sim.py` runs that rule on a simulation of Sony's scheduler: in a game's
+mix the threads that may wake first run at once, and with far more of them than the CPUs can serve a computing thread waits 10 ms at most and gets at
+least 0.44 CPU; with the rule taken out (always first) it gets nothing. `scripts/core-first-use.py` measures it in the core VM with the
+console's rules. Kill switch: `ps5_wake_first=0` in the guest command line.
+
 ## 4. Arguments
 
 **No starvation of Sony, the compositor, gpud or the core.**  A guest thread is born at 740 and `sched_userret` restores 740 on every return to user mode.  Sony's default threads (700), the compositor and gpud workers (700) and the core's kthreads (68) are strictly better, so a guest thread, however long it spins in user mode, can be on a CPU only when no thread of those classes is runnable.  The lend of the rescue policy is capped at 710: it is worse than 700, so even a lent holder never outranks Sony's or our own host threads.  The one way for a guest thread to get better than 740 is the kernel's own turnstile lend (priority inheritance for a lock it holds), which is bounded by the lock's hold and which the policy never touches.

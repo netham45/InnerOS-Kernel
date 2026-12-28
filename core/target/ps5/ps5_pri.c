@@ -24,6 +24,7 @@
 #include "ps5_pri.h"
 #include "ps5_fw.h"
 #include "lkl_vec.h"
+#include "lkl_wake_first.h"
 
 extern struct lkl_ktask *vec_ktask_of(void *td);      /* core/vec/vec_dispatch.c: the registered endpoint record of a td, NULL for any other thread */
 extern int vec_ktask_registered(void *td); /* requires native PROC_LOCK; no ktask dereference */
@@ -289,8 +290,12 @@ static struct { unsigned long long lent, ended, better, refused, borrowed, runni
 /* sleep_pri sites: 1 cpu.sem lease wait, 2 __switch_to sched_sem wait, 3 bind wait (a lend BEFORE a sleep in which the thread may be made the lease owner); 6 = the token was just ACQUIRED, by any route
  * (kernel lkl_cpu_enter: the lease taken free, after a sleep, by a try-get, borrowed, or as a carrier): the holder runs at the ceiling for the whole hold, ended at the entry's LEAVE like the sleep lends. */
 #define PS5_PRI_SITE_ACQUIRED 6
-#define PS5_PRI_SITE_RELEASED 7         /* the token was just RELEASED (kernel lkl_cpu_release: every put and blocked put): the thread's own lend ends and its priority is the one its mapping gives it */
-static void ceiling_end(void *td, int leaked);
+#define PS5_PRI_SITE_RELEASED 7         /* the token was just RELEASED (kernel lkl_cpu_release): the thread's own lend ends and its priority is the one its mapping gives it */
+#define PS5_PRI_SITE_BLOCKED 8          /* released to sleep by a thread that is to wake first (kernel lkl_wakes_first): its lend goes down to LKL_PRI_WAKE instead of ending, if lkl_wake_first() lets it */
+#define PS5_PRI_SITE_SLEEPS 9           /* released to sleep by any other thread */
+#define PRI_SLEPT_LENT 4u               /* kt->pri_slept: the thread lent itself a priority ... */
+#define PRI_SLEPT_WAKE 8u               /* ... which is LKL_PRI_WAKE: it sleeps, or has just woken and has no token yet */
+static void ceiling_end(void *td, int leaked, int sleeps);
 /* Always on (two rdtsc per locked decision, nothing on the lock-free exits): TSC cycles of the thread-locked part of every acquire / sleep decision (`lock`: lock, read, lend or not, unlock) and of every lend's end (`end`:
  * lock, unlend, unlock), count / sum / max.  `ps5: pri ceiling cycles` prices the per-syscall lend churn (the lend and its end are one pair per syscall entry of a guest endpoint). */
 /* All counters are per host CPU: every call into Linux adds to about ten of them, from every CPU at once, and lines they share would cost the calls more than the lend does. */
@@ -347,9 +352,9 @@ ceiling_sleep(int site)
     unsigned long long t0;
 #endif
 
-    if (site == PS5_PRI_SITE_RELEASED) {
+    if (site >= PS5_PRI_SITE_RELEASED) {
         if (td != NULL)
-            ceiling_end(td, 0);                             /* returns without a lock for a thread that is not lent: every non-endpoint thread, every release after a LEAVE */
+            ceiling_end(td, 0, site == PS5_PRI_SITE_RELEASED ? 0 : site);   /* returns without a lock for a thread that is not lent: every non-endpoint thread, every release after a LEAVE */
         return;
     }
 #ifdef LKL_SMP
@@ -357,7 +362,8 @@ ceiling_sleep(int site)
         /* The token was just acquired (kernel lkl_cpu_enter: every acquisition, a sleep for it or not): the holder runs at the ceiling while it holds it.  This is the hot path of
          * the lease, so the common outcomes leave without a lock, a counter or a host call: not a guest endpoint (kthread, carrier, ctl, any other thread), or lent in this entry and still at the ceiling.
          * A thread lent in this entry whose priority is worse than the ceiling again lost its lend to the kernel (turnstile_unpend of a contested kernel mutex it owned calls sched_unlend_prio, which puts the
-         * priority back to base while the thread still holds the token: a nice-19 holder at 759 behind the 740 threads, the 04:43 hang): it takes the locked path below and is lent again. */
+         * priority back to base while the thread still holds the token: a nice-19 holder at 759 behind the 740 threads, the 04:43 hang): it takes the locked path below and is lent again.  So does a thread
+         * that slept with the wake lend: from here on it is a holder. */
         if (td == NULL)
             return;
         kt = vec_ktask_of(td);
@@ -415,7 +421,11 @@ ceiling_sleep(int site)
     if (relent) {
         if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED) && !((unsigned)p.flag >> 31) && p.pri > (unsigned)LKL_PRI_CEILING) {
             sched_lend_fn(td, (unsigned)LKL_PRI_CEILING);            /* kt->pri_slept is already set: the one LEAVE / release still ends exactly one lend */
-            PRI_ADD(ce.relent, 1);
+            if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED) & PRI_SLEPT_WAKE) {
+                __atomic_store_n(&kt->pri_slept, PRI_SLEPT_LENT, __ATOMIC_RELEASE);
+                kt->pri_woke = t0;
+            } else
+                PRI_ADD(ce.relent, 1);
         }
         goto unlock;
     }
@@ -663,11 +673,49 @@ guest_queued(void)
     return runq_base != NULL && (PS5_RQ_LOAD64(runq_base + (unsigned long)pri_curcpu() * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE)) & words) != 0;
 }
 #include "ps5_rqprobe.inc"                      /* lkl_host_td_sched_read / lkl_host_rq_cpu_read for the stranded-endpoint watch (installed by ps5_pri_bind) */
+
+#if LKL_PRI_GUEST != 0
+/* Better than every computing guest thread, worse than the guests' real-time band (719..711) and Sony's 700. */
+#define LKL_PRI_WAKE (LKL_PRI_GUEST - 1)
+#if LKL_PRI_WAKE <= 719
+#error "LKL_PRI_GUEST leaves no level between the guests' real-time threads and their normal ones"
+#endif
+static struct { struct lkl_wake_line l; } __attribute__((aligned(64))) wake_line[LKL_BOOT_MAX_CPUS];
+static unsigned wake_mode = UNLEND_UNSET;
+
+/* The current thread, its thread lock held, released its token and is about to sleep.  1: it sleeps lent to LKL_PRI_WAKE.  Only a thread at the plain guest priority that still has the holder's lend: real-time
+ * guests are better than this level, niced ones wait their turn.  The priority is stored without the kernel's reschedule tail (unlend_cheap): the switch a moment later chooses from the whole queue anyway, and a
+ * sleep that ends at once goes on to lend the holder's priority again.  Kill switch: `ps5_wake_first=0` in the guest command line. */
+static int
+wake_lend(unsigned char *t, struct lkl_ktask *kt, int may)
+{
+    const unsigned long long now = __builtin_ia32_rdtsc(), ran = kt->pri_woke != 0 ? now - kt->pri_woke : 0;
+    const volatile unsigned char *blk;
+    unsigned here;
+
+    if (!may && ran == 0)
+        return 0;
+    kt->pri_woke = 0;
+    if (__atomic_load_n(&wake_mode, __ATOMIC_RELAXED) == UNLEND_UNSET)
+        __atomic_store_n(&wake_mode, (unsigned)lkl_core_user_option("ps5_wake_first", 1), __ATOMIC_RELAXED);
+    if (__atomic_load_n(&wake_mode, __ATOMIC_RELAXED) == 0 || runq_base == NULL ||
+        *(const volatile unsigned short *)(t + PS5_TD_PRIORITY) != LKL_PRI_CEILING || *(const volatile unsigned short *)(t + PS5_TD_BASE_PRI) != LKL_PRI_GUEST)
+        return 0;
+    here = (unsigned)pri_curcpu();
+    blk = runq_base + (unsigned long)here * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE);
+    if (!lkl_wake_first(&wake_line[here % LKL_BOOT_MAX_CPUS].l, now, ran, (runq_word(blk, LKL_PRI_GUEST) & runq_bit(LKL_PRI_GUEST)) != 0, may))
+        return 0;
+    *(volatile unsigned short *)(t + PS5_TD_PRIORITY) = LKL_PRI_WAKE;
+    return 1;
+}
+#else
+static int wake_lend(unsigned char *t, struct lkl_ktask *kt, int may) { (void)t; (void)kt; (void)may; return 0; }
+#endif
 #endif
 
-/* LEAVE (end of the entry) or LEAK (start of the next one): the thread ends its own self-lend. */
+/* LEAVE (end of the entry), LEAK (start of the next one) or a release of the token: the thread ends its own self-lend, or lowers it when it `sleeps` (the site) and is to wake first. */
 static void
-ceiling_end(void *td, int leaked)
+ceiling_end(void *td, int leaked, int sleeps)
 {
     struct lkl_ktask *kt;
 
@@ -685,7 +733,12 @@ ceiling_end(void *td, int leaked)
 
         ki->thread_lock_flags_(td, 0, "lkl", 0);
 #ifdef LKL_SMP
-        if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) == LKL_PRI_CEILING)
+        if (sleeps && wake_lend(td, kt, sleeps == PS5_PRI_SITE_BLOCKED)) {
+            __atomic_store_n(&kt->pri_slept, PRI_SLEPT_LENT | PRI_SLEPT_WAKE, __ATOMIC_RELEASE);
+            ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+            return;
+        }
+        if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) == LKL_PRI_CEILING || (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED) & PRI_SLEPT_WAKE))
             if (!unlend_cheap(td))
                 sched_unlend_fn(td, PS5_PRI_UNLEND_NONE);
         /* The flag the release leaves (ours, the stock path's, or the clock's): the return to user mode switches the thread out on it.  The entry's last release decides (vec_handle counts it). */
@@ -873,11 +926,11 @@ pri_hook(void *td, int role)
 #endif
 #if LKL_PRI_CEILING != 0
     if (role == LKL_PRI_ROLE_LEAK) {
-        ceiling_end(td, 1);
+        ceiling_end(td, 1, 0);
         return 0;
     }
     if (role == LKL_PRI_ROLE_LEAVE)
-        ceiling_end(td, 0);
+        ceiling_end(td, 0, 0);
 #endif
 #if LKL_PRI_RESCUE != 0
     if (role == LKL_PRI_ROLE_ENTRY)
