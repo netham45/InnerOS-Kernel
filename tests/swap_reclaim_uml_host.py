@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Programs swapped out while a game fills memory, in a real kernel: a User-Mode Linux build of the pinned tree with this repo's reclaim, swap and page-fault code
 (mm/) and its virtio_blk.c, on a disk as fast as the console's (tests/swap_reclaim_uml/). Then the same kernel with that disk as the root disk: a program changes pages
-of a mapped file while another writes all it can.
+of a mapped file while another writes all it can; and a program locks all memory while another writes: it is killed though swap is free.
 
-Usage: tests/swap_reclaim_uml_host.py --source LINUX_TREE --work DIR [--jobs N] [--kernel DIR] [--measure]
+Usage: tests/swap_reclaim_uml_host.py --source LINUX_TREE --work DIR [--jobs N] [--kernel DIR] [--measure] [--only BOOT]
   LINUX_TREE  an extracted copy of the pinned upstream commit (kernel/.upstream), e.g. `git -C vendor/lkl archive <pin> | tar x -C DIR`; files are added to it.
   --kernel    another version of this repo's kernel/ directory, to compare with
   --measure   print the times without judging them
@@ -15,11 +15,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ['mm/' + n for n in ('filemap.c', 'memory.c', 'page_alloc.c', 'page_io.c', 'swap.h', 'swap_state.c', 'swapfile.c', 'swap_slots.c', 'vmscan.c')] + \
         ['include/linux/' + n for n in ('mm.h', 'mmu_notifier.h', 'sched.h', 'swap_disk.h')] + ['drivers/block/virtio_blk.c', 'block/blk-settings.c', 'block/blk-wbt.c']
-EARLY = ['mm/read_early.c', 'include/linux/read_early.h', 'fs/open.c']    # mm/filemap.c and mm/memory.c use it
 CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BINFMT_ELF=y', 'CONFIG_PROC_FS=y',
           'CONFIG_BLK_DEV_INITRD=y', 'CONFIG_FUTEX=y', 'CONFIG_POSIX_TIMERS=y', 'CONFIG_HIGH_RES_TIMERS=y', 'CONFIG_MULTIUSER=y', 'CONFIG_DEVTMPFS=y', 'CONFIG_SHMEM=y',
           'CONFIG_TMPFS=y', 'CONFIG_BLOCK=y', 'CONFIG_BLK_DEV=y', 'CONFIG_BLK_WBT=y', 'CONFIG_BLK_WBT_MQ=y', 'CONFIG_SWAP=y', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y',
-          'CONFIG_ADVISE_SYSCALLS=y', 'CONFIG_VM_EVENT_COUNTERS=y', 'CONFIG_VIRTIO_UML=y', 'CONFIG_VIRTIO_BLK=y',
+          'CONFIG_ADVISE_SYSCALLS=y', 'CONFIG_VM_EVENT_COUNTERS=y', 'CONFIG_BLK_DEV_UBD=y', 'CONFIG_VIRTIO_UML=y', 'CONFIG_VIRTIO_BLK=y',
           'CONFIG_SCHEDSTATS=y', 'CONFIG_PROC_SYSCTL=y']
 LIMIT_US = 100000    # no thread waits longer than this for a lock or a page, whoever else is being swapped out
 MAPPED_US = 400000   # one write of the root disk takes 800 ms: a page fault that waited for it to end took as long
@@ -37,13 +36,10 @@ def put(path, text):
 
 
 def put_kernel(src, kernel, files):
-    """This repo's version of @files, and of read_early.c, which upstream's mm/Makefile does not have.  An older @kernel may not have all."""
-    for name in files + EARLY:
+    """This repo's version of @files.  An older @kernel may not have all."""
+    for name in files:
         if (kernel / name).exists():
             put(src / name, (kernel / name).read_text())
-    makefile = src / 'mm/Makefile'
-    if (kernel / EARLY[0]).exists() and 'read_early.o' not in makefile.read_text():
-        makefile.write_text(makefile.read_text() + '\nobj-y += read_early.o\n')
 
 
 def main():
@@ -53,6 +49,7 @@ def main():
     ap.add_argument('--jobs', type=int, default=2)
     ap.add_argument('--kernel', type=Path, default=ROOT / 'kernel')
     ap.add_argument('--measure', action='store_true')
+    ap.add_argument('--only', choices=('load', 'root', 'locked'), help='one boot of the three, which is not judged beyond its own checks')
     a = ap.parse_args()
     src, work = a.source.resolve(), a.work.resolve()
     out, test = work / 'kernel', ROOT / 'tests/swap_reclaim_uml'
@@ -91,15 +88,20 @@ def main():
         sys.stderr.write(build.stderr[-6000:])
         return 1
 
+    swap = work / 'swap.img'
+    with open(swap, 'wb') as f:
+        f.truncate(1 << 30)
     said = ''
-    for more in ([], ['disk.root=1', '--', 'root']):
+    for more in ([], ['disk.root=1', '--', 'root'], [f'ubd0={swap}', 'disk.root=1', '--', 'locked']):
+        if a.only and a.only != (more or ['load'])[-1]:
+            continue
         p = subprocess.run(['timeout', '300', 'setarch', '-R', str(out / 'linux'), 'mem=704M', 'movablecore=528M', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1', *more],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)), text=True, errors='replace',
                            start_new_session=True)    # a panicking UML kernel kills its process group
         said += p.stdout
     print(said)
-    ok = said.count('DONE 0') == 2 and not re.search(r'FAIL|BUG|WARNING|Out of memory', said)
-    if not a.measure:
+    ok = said.count('DONE 0') == (1 if a.only else 3) and not re.search(r'FAIL|BUG|WARNING', said) and said.count('Out of memory') == (a.only in (None, 'locked'))
+    if not a.measure and not a.only:
         waits = re.findall(r'RESULT (\S+ (?:lock|grow|swapin|mapped)) .*max_us=(\d+)', said)
         ok = ok and len(waits) == 10
         for what, us in waits:

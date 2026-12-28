@@ -5,11 +5,10 @@
  * The reader is Borderlands 4's under Wine: it has a list of pieces, reads one into a free buffer, tells a server process that it is done (Wine's one request to wineserver) and goes on with the next.
  * Four helpers take the finished pieces in turn, compare every word with what was written, and give the buffer back.
  *
- *   game_reads make DISK MIB            an ext4 file system on DISK, with a file whose every word says where it is, and a small one for `safe`
+ *   game_reads make DISK MIB            an ext4 file system on DISK, with a file whose every word says where it is
  *   game_reads run ORDER PIECES FIRST BUFFERS  ORDER: next (each piece after the one before), apart (none), game (as in the game: 45 % of the pieces follow the one before);  one JSON line
- *   game_reads safe                     what a program may do with a buffer, a file and itself while a read is on its way
  *   game_reads crowd SECONDS MIB        eight threads that read and compare, beside MIB of other memory in use
- *   game_reads broken                   the disk fails at the end of the file: a program that uses what it read there gets SIGBUS, never wrong words
+ *   game_reads broken                   the disk fails at the end of the file: read() returns the error, never wrong words and never a signal
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -35,8 +34,6 @@
 #define BUFFERS 32u
 #define DIRECTORY "/mnt/game"
 #define DATA DIRECTORY "/data"
-#define SMALL DIRECTORY "/small"
-#define SMALL_BYTES (32u << 20)
 
 static uint64_t now(void)
 {
@@ -118,7 +115,6 @@ static int make(char **argv)
     need(waitpid(pid, &status, 0) == pid && status == 0, "mke2fs");
     mkdir(DIRECTORY, 0755);
     need(mount(node, DIRECTORY, "ext4", 0, NULL) == 0, "mount");
-    make_file(SMALL, SMALL_BYTES);
     make_file(DATA, (uint64_t)atoi(argv[1]) << 20);
     forget();
     printf("{\"fixture\":\"game_reads\",\"event\":\"make\",\"ok\":true}\n");
@@ -247,104 +243,31 @@ static int run(char **argv)
     return 0;
 }
 
-/* Two reads: the second one follows the first at once, so it is on its way when this returns. */
-static uint64_t *on_its_way(int fd, uint64_t at, size_t n)
-{
-    char *p = memory(PIECE + n);
-
-    memset(p, 1, PIECE + n);
-    forget();
-    need(pread(fd, p, PIECE, 0) == PIECE, "pread");
-    need(pread(fd, p + PIECE, n, (off_t)at) == (ssize_t)n, "pread");
-    return (uint64_t *)(p + PIECE);
-}
-static int safe(void)
-{
-    const size_t n = 1 << 20;
-    int fd = open(SMALL, O_RDONLY), rw, pipes[2], status;
-    uint64_t *p, *q, a = 8 << 20, b = 12 << 20;
-    char copy[4096] __attribute__((aligned(8)));
-    pid_t pid;
-
-    need(fd >= 0, "open");
-    p = on_its_way(fd, a, n);                                       /* read by the program itself, last page first */
-    need(right(p + (n - 4096) / 8, a + n - 4096, 4096) && right(p, a, n), "own look");
-    p = on_its_way(fd, a + 512, n);                                 /* the file's pages are not the buffer's */
-    need(right(p, a + 512, n), "own look, 512 bytes further");
-    p = on_its_way(fd, a, n);                                       /* a child has a copy of its own */
-    pid = fork();
-    if (pid == 0) {
-        need(right(p, a, n), "child");
-        memset(p, 0, n);
-        _exit(0);
-    }
-    need(waitpid(pid, &status, 0) == pid && status == 0 && right(p, a, n), "fork");
-    p = on_its_way(fd, a, n);                                       /* moved, and half of it given back */
-    q = mremap(p, n, 2 * n, MREMAP_MAYMOVE);
-    need(q != MAP_FAILED && munmap((char *)q + n / 2, n / 2) == 0 && right(q, a, n / 2), "mremap");
-    p = on_its_way(fd, a, n);                                       /* read-only, then written to */
-    need(mprotect(p, n, PROT_READ) == 0 && right(p, a, n) && mprotect(p, n, PROT_READ | PROT_WRITE) == 0, "mprotect");
-    memset(p, 2, n);
-    need(p[5] == 0x0202020202020202ull, "write after mprotect");
-    p = on_its_way(fd, a, n);                                       /* written to at once: the page has the file's words and the new one */
-    p[100] = 7;
-    need(p[100] == 7 && right(p, a, 800) && right(p + 101, a + 808, n - 808), "write into the buffer");
-    p = on_its_way(fd, a, n);                                       /* thrown away */
-    need(munmap(p, n) == 0, "munmap");
-    p = on_its_way(fd, a, n);
-    need(madvise(p, n, MADV_DONTNEED) == 0 && p[3] == 0, "MADV_DONTNEED");
-    need(pipe(pipes) == 0, "pipe");                                 /* the kernel reads the buffer */
-    p = on_its_way(fd, a, n);
-    need(write(pipes[1], p + 8192 / 8, 4096) == 4096 && read(pipes[0], copy, 4096) == 4096 && right((uint64_t *)copy, a + 8192, 4096), "write() from the buffer");
-    p = on_its_way(fd, a, n);                                       /* another read into the same place wins */
-    need(pread(fd, p, n, (off_t)b) == (ssize_t)n && right(p, b, n), "read twice");
-    /* Two places of the file change places while both are read: the buffers hold the old words. */
-    p = on_its_way(fd, a, n);
-    q = memory(n);
-    need(pread(fd, q, n, (off_t)b) == (ssize_t)n, "pread");
-    rw = open(SMALL, O_RDWR);
-    need(rw >= 0 && pwrite(rw, q, n, (off_t)a) == (ssize_t)n && pwrite(rw, p, n, (off_t)b) == (ssize_t)n, "pwrite");
-    need(right(p, a, n) && right(q, b, n), "buffers after the file changed");
-    forget();
-    need(pread(fd, q, n, (off_t)a) == (ssize_t)n && right(q, b, n) && pread(fd, q, n, (off_t)b) == (ssize_t)n && right(q, a, n), "file after the change");
-    need(pwrite(rw, p, n, (off_t)a) == (ssize_t)n, "pwrite");
-    fill(q, b, n);
-    need(pwrite(rw, q, n, (off_t)b) == (ssize_t)n && close(rw) == 0, "pwrite");
-    p = on_its_way(fd, a, n);                                       /* shorter while it is read */
-    need(truncate(SMALL, 4 << 20) == 0 && right(p, a, n), "truncate");
-    need(close(fd) == 0, "close");
-    make_file(SMALL, SMALL_BYTES);
-    fd = open(SMALL, O_RDONLY);
-    need(fd >= 0, "open");
-    pid = fork();                                                   /* a program that ends with a read on its way */
-    if (pid == 0) {
-        (void)on_its_way(fd, a, n);
-        _exit(0);
-    }
-    need(waitpid(pid, &status, 0) == pid && status == 0, "exit");
-    printf("{\"fixture\":\"game_reads\",\"event\":\"safe\",\"ok\":true}\n");
-    return 0;
-}
-
+/* Reads that follow each other as the game's do, up to the end of what the disk still has and past it. */
 static int broken(void)
 {
-    const size_t n = 1 << 20;
-    int fd = open(DATA, O_RDONLY), status;
+    int fd = open(DATA, O_RDONLY), errors = 0;
+    uint64_t *p = memory(PIECE);
     struct stat st;
-    uint64_t *p, at;
-    pid_t pid;
 
     need(fd >= 0 && fstat(fd, &st) == 0, "open");
-    at = (uint64_t)st.st_size - 2 * n;
-    pid = fork();
-    if (pid == 0) {
-        p = on_its_way(fd, at, n);
-        _exit(right(p, at, n) ? 3 : 4);
+    forget();
+    for (uint64_t at = 0; at < (uint64_t)st.st_size; at += PIECE) {
+        ssize_t got;
+
+        memset(p, 1, PIECE);
+        got = pread(fd, p, PIECE, (off_t)at);
+        need(got >= 0 || errno == EIO, "another error than EIO");
+        need(got <= 0 || right(p, at, (size_t)got & ~7ul), "the read gave what was not written");
+        if (got == PIECE)
+            continue;
+        need(got != 0, "nothing, and no error");
+        need(pread(fd, p, PIECE, (off_t)at + (got > 0 ? got : 0)) == -1 && errno == EIO, "the rest of a short read");
+        if (++errors == 64)
+            break;
     }
-    need(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS, "no SIGBUS");
-    p = memory(n);
-    need(pread(fd, p, n, (off_t)at) == -1 && errno == EIO, "a read that waits returns the error");
-    printf("{\"fixture\":\"game_reads\",\"event\":\"broken\",\"ok\":true}\n");
+    need(errors != 0, "every read gave data, the failed ones too");
+    printf("{\"fixture\":\"game_reads\",\"event\":\"broken\",\"ok\":true,\"errors\":%d}\n", errors);
     return 0;
 }
 
@@ -409,19 +332,10 @@ int main(int argc, char **argv)
         return make(argv + 2);
     if (argc == 6 && !strcmp(argv[1], "run"))
         return run(argv + 2);
-    if (argc == 2 && !strcmp(argv[1], "safe"))
-        return safe();
     if (argc == 2 && !strcmp(argv[1], "broken"))
         return broken();
     if (argc == 4 && !strcmp(argv[1], "crowd"))
         return crowd(argv + 2);
-    if (argc == 3 && !strcmp(argv[1], "early")) {                    /* 0: reads wait for the disk, as in the kernel before */
-        int fd = open("/sys/module/kernel/parameters/read_early", O_WRONLY);
-
-        need(fd >= 0 && write(fd, argv[2], 1) == 1, "read_early");
-        printf("{\"fixture\":\"game_reads\",\"event\":\"early\",\"ok\":true}\n");
-        return 0;
-    }
     fprintf(stderr, "usage: see the top of game_reads.c\n");
     return 2;
 }

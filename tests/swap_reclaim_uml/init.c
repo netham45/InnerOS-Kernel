@@ -21,6 +21,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/swap.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -254,14 +255,14 @@ static void load(const char *name, unsigned round, unsigned threads)
 	munmap(m, GAME);
 }
 
-static void swap_on(const char *dev)
+static void swap_on(const char *dev, unsigned long bytes)
 {
 	static char page[PAGE];
 	uint32_t *h = (uint32_t *)(page + 1024);
 	int fd = open(dev, O_RDWR);
 
 	h[0] = 1;
-	h[1] = DISK / PAGE - 1;
+	h[1] = bytes / PAGE - 1;
 	memcpy(page + PAGE - 10, "SWAPSPACE2", 10);
 	CHECK(fd >= 0 && write(fd, page, PAGE) == (ssize_t)PAGE && fsync(fd) == 0);
 	close(fd);
@@ -338,6 +339,38 @@ static void mapped(void)
 	show("root", "mapped", &lock_times);
 }
 
+/*
+ * With disk.root=1 and swap on another disk: a program locks all the memory there is, so there is nothing to swap out though swap is free, while another writes to a file all
+ * the time.  Pages under way to a disk are not a reason to wait then: the first one is killed, as without the writes, and the other goes on.
+ */
+static void locked(void)
+{
+	enum { SECONDS = 30 };
+	const int fd = open("/dev/vda", O_RDWR);
+	uint64_t *m = mmap(NULL, 32 * MIB, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), start, n = 0;
+	struct sysinfo si;
+	int st = 0;
+	pid_t pid;
+
+	CHECK(m != MAP_FAILED && mlock(m, 32 * MIB) == 0);
+	swap_on("/dev/ubda", 1024 * MIB);
+	pid = fork();
+	if (pid == 0) {
+		put("/proc/self/oom_score_adj", "1000");
+		for (;;)
+			if (mmap(NULL, MIB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_LOCKED | MAP_POPULATE, -1, 0) == MAP_FAILED)
+				_exit(1);
+	}
+	for (start = now_us(); waitpid(pid, &st, WNOHANG) == 0 && now_us() - start < SECONDS * 1000000ull; n++) {
+		m[n % 8192 * 512] = n;		/* its pages are locked in memory: it needs no more to go on */
+		CHECK(sync_file_range(fd, n % 8192 * PAGE, PAGE, SYNC_FILE_RANGE_WRITE) == 0);
+		nap_us(200);
+	}
+	CHECK(sysinfo(&si) == 0);
+	printf("RESULT locked ms=%lu status=%x swap_free_mib=%ld written_mib=%ld\n", (unsigned long)(now_us() - start) / 1000, st, (long)(si.freeswap * si.mem_unit / MIB), vmstat("nr_written") / 256);
+	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+}
+
 int main(int argc, char **argv)
 {
 	int p[2], st;
@@ -357,7 +390,12 @@ int main(int argc, char **argv)
 		printf("DONE %d\n", fails);
 		reboot(RB_POWER_OFF);
 	}
-	swap_on("/dev/vda");
+	if (argc > 1 && !strcmp(argv[1], "locked")) {
+		locked();
+		printf("DONE %d\n", fails);
+		reboot(RB_POWER_OFF);
+	}
+	swap_on("/dev/vda", DISK);
 	for (int n = 0; n < 3; n++) {
 		const char *name = (const char *[]){ "game-like", "six-threads", "buffers" }[n];
 
