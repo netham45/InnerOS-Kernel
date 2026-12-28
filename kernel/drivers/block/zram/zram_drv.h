@@ -143,10 +143,6 @@ struct zram {
 	/* InnerOS overlay: cold pages on the swap disk, see zram_drv.c */
 	struct shrinker *wb_shrinker;
 	struct notifier_block wb_swapoff;
-	struct notifier_block wb_oom;
-	wait_queue_head_t wb_oom_wait;
-	unsigned long wb_asked;		/* passes asked for because memory has run out */
-	unsigned long wb_done;		/* the last of them that is over */
 	struct work_struct wb_work;
 	struct mutex wb_lock;		/* moving pages out, or back in for swapoff */
 	unsigned long wb_wanted;	/* jiffies: memory was last short */

@@ -215,10 +215,18 @@ bool add_to_swap(struct folio *folio)
 		return false;
 
 	/*
-	 * InnerOS: the node this may need comes from what is kept for reclaim, like what zram stores the page in, and from other CPUs' lists if nothing else is left: one page
-	 * of nodes for up to 448 pages that go.  A page that got none was made active, as if it were in use.
+	 * XArray node allocations from PF_MEMALLOC contexts could
+	 * completely exhaust the page allocator. __GFP_NOMEMALLOC
+	 * stops emergency reserves from being allocated.
+	 *
+	 * TODO: this could cause a theoretical memory reclaim
+	 * deadlock in the swap out path.
 	 */
-	err = add_to_swap_cache(folio, entry, GFP_NOIO | __GFP_NOWARN, NULL);
+	/*
+	 * Add it to the swap cache.
+	 */
+	err = add_to_swap_cache(folio, entry,
+			__GFP_HIGH|__GFP_NOMEMALLOC|__GFP_NOWARN, NULL);
 	if (err)
 		/*
 		 * add_to_swap_cache() doesn't return -EEXIST, so we can safely

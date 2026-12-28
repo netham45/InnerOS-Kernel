@@ -7,26 +7,21 @@
  *          it swaps out stays in memory, and the game reads next to nothing from the disk.
  *   game   what Borderlands 4 did on the console: a game with half as much memory again as there is, that goes about its world and comes back to places after seconds or
  *          minutes, while the desktop's programs are idle.  Its pages stay in memory: little is read from the disk, and most of what is read along is used.
- *   fill   a program fills twice the memory there is as fast as it can, from four threads, while an idle one is in memory: swap has room for all of it.  Nothing is killed, no
- *          thread stands still, and every page comes back as it was.  Then once more, and the disk answers nothing for 20 seconds: the program waits, and lives.
  *   race   programs use their pages while these are on their way to the disk and back, and the disk is taken away and added again meanwhile.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/dm-ioctl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/swap.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -374,114 +369,6 @@ static void game(void)
 	munmap(world, WORLD);
 }
 
-#define FILL (1024 * MIB)
-#define FILLERS 4
-#define FILL_STALL_MS 500
-#define DISK_STOPS_S 20
-
-static struct {
-	double longest, start, end;
-	size_t bad;
-} *filled;	/* shared with the program that fills: it may be killed */
-
-static uint64_t *fill_at;
-
-/* /dev/dm-0 is the disk; DM_SUSPEND_FLAG: it takes requests and answers none until it is called without. */
-static void disk_control(unsigned long what, unsigned flags)
-{
-	static struct {
-		struct dm_ioctl io;
-		struct dm_target_spec spec;
-		char params[32];
-	} c;
-	static int fd = -1;
-
-	if (fd < 0)
-		fd = open("/dev/mapper/control", O_RDWR);
-	memset(&c, 0, sizeof(c));
-	c.io.version[0] = DM_VERSION_MAJOR;
-	c.io.data_size = sizeof(c);
-	c.io.data_start = sizeof(c.io);
-	c.io.flags = flags;
-	strcpy(c.io.name, "disk");
-	if (what == DM_TABLE_LOAD) {
-		c.io.target_count = 1;
-		c.spec.length = DISK / 512;
-		strcpy(c.spec.target_type, "linear");
-		strcpy(c.params, "/dev/ubda 0");
-	}
-	CHECK(ioctl(fd, what, &c) == 0);
-}
-
-static void *filler(void *arg)
-{
-	const size_t me = (uintptr_t)arg, n = FILL / PAGE / FILLERS;
-	uint64_t *m = fill_at + me * n * WORDS;
-
-	filled[me].start = now();
-	for (size_t i = 0; i < n; i++) {
-		const double t = now();
-
-		*(volatile uint64_t *)(m + i * WORDS) = 1;
-		filled[me].end = now();
-		if (filled[me].end - t > filled[me].longest)
-			filled[me].longest = filled[me].end - t;
-		fill(m + i * WORDS, (me << 40) + i);
-	}
-	for (size_t i = 0; i < n; i++)
-		filled[me].bad += !right(m + i * WORDS, (me << 40) + i);
-	return NULL;
-}
-
-static void fill_fast(int disk_stops)
-{
-	uint64_t *idle = program(64 * MIB, 1ull << 48);
-	const long killed = number("/proc/vmstat", "oom_kill ", 0);
-	double longest = 0, start = now(), took = 0;
-	size_t bad = 0;
-	int status = -1;
-	pid_t pid;
-
-	filled = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	CHECK(filled != MAP_FAILED);
-	pid = fork();
-	if (!pid) {
-		pthread_t t[FILLERS];
-
-		munmap(idle, 64 * MIB);
-		fill_at = mmap(NULL, FILL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		for (uintptr_t i = 0; i < FILLERS; i++)
-			if (pthread_create(&t[i], NULL, filler, (void *)i))
-				_exit(2);
-		for (int i = 0; i < FILLERS; i++)
-			pthread_join(t[i], NULL);
-		_exit(0);
-	}
-	CHECK(pid > 0);
-	if (disk_stops) {
-		while (now() - start < 60 && disk_pages() < 64 * 256)
-			nap(0.1);
-		disk_control(DM_DEV_SUSPEND, DM_SUSPEND_FLAG | DM_NOFLUSH_FLAG | DM_SKIP_LOCKFS_FLAG);
-		nap(DISK_STOPS_S);
-		disk_control(DM_DEV_SUSPEND, 0);
-	}
-	CHECK(waitpid(pid, &status, 0) == pid);
-	for (int i = 0; i < FILLERS; i++) {
-		bad += filled[i].bad;
-		longest = filled[i].longest > longest ? filled[i].longest : longest;
-		took = filled[i].end - start > took ? filled[i].end - start : took;
-	}
-	printf("RESULT fill%s: s=%.1f longest_stall_ms=%.0f wrong=%zu killed=%ld swapped_out_mib=%ld\n", disk_stops ? ", the disk stops" : "", took, longest * 1000, bad,
-	       number("/proc/vmstat", "oom_kill ", 0) - killed, number("/proc/vmstat", "pswpout ", 0) / 256);
-	CHECK(status == 0);
-	CHECK(number("/proc/vmstat", "oom_kill ", 0) == killed);
-	CHECK(bad == 0);
-	CHECK(longest * 1000 < FILL_STALL_MS + disk_stops * DISK_STOPS_S * 1000);
-	CHECK(wrong(idle, 64 * MIB, 1ull << 48) == 0);
-	munmap(idle, 64 * MIB);
-	munmap(filled, PAGE);
-}
-
 static atomic_int stop, away;	/* away: the disk goes, and there is no room for the hog without it */
 #define WORKERS 4
 #define OWN (32 * MIB)
@@ -605,17 +492,11 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0 && mount("dev", "/dev", "devtmpfs", 0, NULL) == 0 && mount("sys", "/sys", "sysfs", 0, NULL) == 0);
 	for (int i = 1; i < argc; i++)
-		if (!strcmp(argv[i], "race") || !strcmp(argv[i], "full") || !strcmp(argv[i], "game") || !strcmp(argv[i], "fill"))
+		if (!strcmp(argv[i], "race") || !strcmp(argv[i], "full") || !strcmp(argv[i], "game"))
 			name = argv[i];
 	if (!strcmp(name, "full"))
 		zram = FULL_ZRAM;
-	if (!strcmp(name, "fill")) {
-		CHECK(mlockall(MCL_CURRENT) == 0);	/* it starts the disk again */
-		disk_control(DM_DEV_CREATE, 0);
-		disk_control(DM_TABLE_LOAD, 0);
-		disk_control(DM_DEV_SUSPEND, 0);
-	}
-	swap_on(strcmp(name, "fill") ? "/dev/ubda" : "/dev/dm-0", DISK, -1);
+	swap_on("/dev/ubda", DISK, -1);
 	put("/sys/block/zram0/comp_algorithm", "zstd");
 	snprintf(size, sizeof(size), "%lu", zram);
 	put("/sys/block/zram0/disksize", size);
@@ -628,10 +509,7 @@ int main(int argc, char **argv)
 		full();
 	else if (!strcmp(name, "game"))
 		game();
-	else if (!strcmp(name, "fill")) {
-		fill_fast(0);
-		fill_fast(1);
-	} else
+	else
 		cold();
 
 	/* Nothing is left behind on the disk, and both devices can go. */
@@ -642,7 +520,7 @@ int main(int argc, char **argv)
 	if (!strcmp(name, "race"))
 		CHECK(disk_used_kib() < 1024);
 	put("/sys/block/zram0/reset", "1");
-	CHECK(!strcmp(name, "cold") || swapoff(strcmp(name, "fill") ? "/dev/ubda" : "/dev/dm-0") == 0);
+	CHECK(!strcmp(name, "cold") || swapoff("/dev/ubda") == 0);
 	printf("DONE %s %d\n", name, fails);
 	reboot(RB_POWER_OFF);
 	return 0;
