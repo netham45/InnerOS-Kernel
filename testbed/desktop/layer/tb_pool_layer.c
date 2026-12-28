@@ -21,7 +21,7 @@
  * read from a fence behind every submission. As there, work is on that queue only once its semaphores are signalled: until then the Vulkan
  * runtime keeps it, and no other program waits for it. Simpler than the console: lavapipe's own pages of a freed allocation go at once, only its
  * bytes stay counted here; the GPU's progress is lavapipe's; a queue is never lost.
- * PS5WL_VULKAN_LIBRARY names this file, so that gpud finds ps5wl_radv_reap_retired and ps5wl_radv_memory_move (it links the loader for the rest).
+ * PS5WL_VULKAN_LIBRARY names this file, so that gpud finds ps5wl_radv_reap_retired (it links the loader for the rest).
  * Its test is tests/pool_layer_host.py.
  *
  * TB_POOL_STAT names a file rewritten at every change:
@@ -49,14 +49,13 @@
 #define EXPORT __attribute__((visibility("default")))
 
 struct inst { void *key; VkInstance handle; PFN_vkGetInstanceProcAddr gipa; PFN_vkDestroyInstance destroy; };
-struct ps5wl_moved { const void *va; uint64_t bytes; };         /* gpud's (gpu-server/include/ps5wl_gpu_guest.h) */
 struct dev {
     void *key; VkDevice handle; PFN_vkGetDeviceProcAddr gdpa; PFN_vkDestroyDevice destroy;
     PFN_vkAllocateMemory alloc; PFN_vkFreeMemory free_memory; uint32_t memory_types;
     PFN_vkGetMemoryFdKHR get_fd; PFN_vkGetMemoryFdPropertiesKHR get_fd_properties;
     PFN_vkQueueSubmit submit; PFN_vkQueueSubmit2 submit2; PFN_vkCreateFence create_fence; PFN_vkDestroyFence destroy_fence;
     PFN_vkGetFenceStatus fence_status; PFN_vkWaitForFences wait_fences; PFN_vkWaitSemaphores wait_semaphores;
-    PFN_vkGetSemaphoreCounterValue counter_value; PFN_vkSignalSemaphore signal; PFN_vkQueueWaitIdle queue_idle; PFN_vkDeviceWaitIdle device_idle;
+    PFN_vkGetSemaphoreCounterValue counter_value; PFN_vkQueueWaitIdle queue_idle; PFN_vkDeviceWaitIdle device_idle;
     PFN_vkCreateImage create_image; PFN_vkDestroyImage destroy_image; PFN_vkGetImageMemoryRequirements image_needs;
     PFN_vkGetImageMemoryRequirements2 image_needs2; PFN_vkGetDeviceImageMemoryRequirements device_image_needs;
 };
@@ -246,8 +245,10 @@ static void see_ready(void)
     pthread_mutex_unlock(&queue.submit_lock);
 }
 
-static uint64_t see_finished(struct radv_ps5_queue *q)
+/* The newest submission before which every one has finished. */
+static uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *q)
 {
+    see_ready();
     pthread_mutex_lock(&lock);
     for (struct marker *m = markers; m; m = m->next) {
         struct dev *d = m->fence ? find_dev(key_of(m->device)) : NULL;
@@ -267,42 +268,6 @@ static uint64_t see_finished(struct radv_ps5_queue *q)
     const uint64_t completed = q->completed_seq;
     pthread_mutex_unlock(&lock);
     return completed;
-}
-
-/* The newest submission before which every one has finished. */
-static uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *q)
-{
-    see_ready();
-    return see_finished(q);
-}
-
-/* gpud puts other pages behind addresses of imports, while the queue stands still (Mesa patch 0224). The driver keeps later submissions back; here they wait for the lock, and
- * so does a vkSignalSemaphore. Work that waits for a semaphore is lavapipe's already and starts when that is signalled, by the work before it at the latest: such work has
- * 10 ms to start and be seen. */
-EXPORT int ps5wl_radv_memory_move(const struct ps5wl_moved *moved, uint32_t count, uint64_t timeout_ns, int (*move)(void *data, int back), void *data);
-EXPORT int ps5wl_radv_memory_move(const struct ps5wl_moved *moved, uint32_t count, uint64_t timeout_ns, int (*move)(void *data, int back), void *data)
-{
-    const struct timespec nap = { .tv_nsec = 200000 };
-    const uint64_t until = os_time_get_nano() + timeout_ns;
-    int rc = EAGAIN;
-    (void)moved, (void)count;       /* there is no other address for these pages */
-    pthread_mutex_lock(&queue.submit_lock);
-    for (uint64_t now = os_time_get_nano(), rest = now; now < until; nanosleep(&nap, NULL), now = os_time_get_nano()) {
-        pthread_mutex_lock(&lock);
-        enqueue_ready();
-        const bool more = waiting != NULL;
-        pthread_mutex_unlock(&lock);
-        if (see_finished(&queue) < queue.submitted_seq) {
-            rest = now;
-            continue;
-        }
-        if (more && now - rest < 10000000)
-            continue;
-        rc = move(data, 0);
-        break;
-    }
-    pthread_mutex_unlock(&queue.submit_lock);
-    return rc;
 }
 
 static bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *q, uint64_t seq, uint64_t timeout)
@@ -542,14 +507,6 @@ REAPING(WaitSemaphores, wait_semaphores, (VkDevice object, const VkSemaphoreWait
 REAPING(GetSemaphoreCounterValue, counter_value, (VkDevice object, VkSemaphore semaphore, uint64_t *value), semaphore, value)
 REAPING(QueueWaitIdle, queue_idle, (VkQueue object))
 REAPING(DeviceWaitIdle, device_idle, (VkDevice object))
-
-static VKAPI_ATTR VkResult VKAPI_CALL tb_SignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *info)
-{
-    pthread_mutex_lock(&queue.submit_lock);
-    const VkResult result = dev_of(device)->signal(device, info);
-    pthread_mutex_unlock(&queue.submit_lock);
-    return result;
-}
 
 static void record(VkDevice device, VkDeviceMemory memory, uint64_t size, uint64_t imported, int fd, void *map, uint64_t map_bytes, const void *pointer)
 {
@@ -893,7 +850,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL tb_CreateDevice(VkPhysicalDevice physical,
                           (PFN_vkWaitSemaphores)(gdpa(*device, "vkWaitSemaphores") ? gdpa(*device, "vkWaitSemaphores") : gdpa(*device, "vkWaitSemaphoresKHR")),
                           (PFN_vkGetSemaphoreCounterValue)(gdpa(*device, "vkGetSemaphoreCounterValue") ?
                               gdpa(*device, "vkGetSemaphoreCounterValue") : gdpa(*device, "vkGetSemaphoreCounterValueKHR")),
-                          (PFN_vkSignalSemaphore)(gdpa(*device, "vkSignalSemaphore") ? gdpa(*device, "vkSignalSemaphore") : gdpa(*device, "vkSignalSemaphoreKHR")),
                           (PFN_vkQueueWaitIdle)gdpa(*device, "vkQueueWaitIdle"),
                           (PFN_vkDeviceWaitIdle)gdpa(*device, "vkDeviceWaitIdle"),
                           (PFN_vkCreateImage)gdpa(*device, "vkCreateImage"),
@@ -917,7 +873,6 @@ static PFN_vkVoidFunction own_device_proc(const char *name)
     if (!strcmp(name, "vkQueueSubmit2") || !strcmp(name, "vkQueueSubmit2KHR")) return (PFN_vkVoidFunction)tb_QueueSubmit2;
     if (!strcmp(name, "vkWaitForFences")) return (PFN_vkVoidFunction)tb_WaitForFences;
     if (!strcmp(name, "vkWaitSemaphores") || !strcmp(name, "vkWaitSemaphoresKHR")) return (PFN_vkVoidFunction)tb_WaitSemaphores;
-    if (!strcmp(name, "vkSignalSemaphore") || !strcmp(name, "vkSignalSemaphoreKHR")) return (PFN_vkVoidFunction)tb_SignalSemaphore;
     if (!strcmp(name, "vkGetFenceStatus")) return (PFN_vkVoidFunction)tb_GetFenceStatus;
     if (!strcmp(name, "vkGetSemaphoreCounterValue") || !strcmp(name, "vkGetSemaphoreCounterValueKHR")) return (PFN_vkVoidFunction)tb_GetSemaphoreCounterValue;
     if (!strcmp(name, "vkQueueWaitIdle")) return (PFN_vkVoidFunction)tb_QueueWaitIdle;

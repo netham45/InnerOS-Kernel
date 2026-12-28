@@ -4977,8 +4977,8 @@ do_lkl_set_limits(struct gpu_dev *g, struct gpu_job *j)
     job_reply(g, j, e == 0 ? VGPU_RESP_OK_NODATA : VGPU_RESP_ERR_UNSPEC, NULL, 0);
 }
 
-/* SIZE_3D, POOL_GIVE and MOVE wait for the server without holding the worker (it computes the layout under its renderer lock, maps a chunk's pages, waits for the GPU before it answers): the
- * request is a fixed transaction on mem_conn, its answer an event; the jobs that need mem_conn meanwhile wait in mem_head and run, in order, when it is free again. */
+/* SIZE_3D and POOL_GIVE wait for the server without holding the worker (it computes the layout under its renderer lock, maps a chunk's pages before it answers): the request is a fixed
+ * transaction on mem_conn, its answer an event; the jobs that need mem_conn meanwhile wait in mem_head and run, in order, when it is free again. */
 static void mem_step(struct gpu_dev *g, int broken);
 
 static int
@@ -5002,7 +5002,6 @@ mem_job(u32 type)
     case VGPU_CMD_LKL_SIZE_3D:
     case VGPU_CMD_LKL_POOL_GIVE:
     case VGPU_CMD_LKL_POOL_TAKE:
-    case VGPU_CMD_LKL_MOVE:
         return 1;
     default:
         return 0;
@@ -5036,23 +5035,14 @@ mem_end(struct gpu_dev *g)
     retire_resume(g);
 }
 
-/* The pages a POOL_GIVE or MOVE gives the server stay recorded for good: it may hold part of them. */
-static void
-mem_uncertain(const struct gpu_job *j, const struct vgpu_mem_entry *ents, u32 n, u64 bytes)
-{
-    const int move = j->hdr.type == VGPU_CMD_LKL_MOVE;
-
-    gpu_guest_record(move ? ents + n / 2 : ents, move ? n / 2 : n, move ? bytes / 2 : bytes, 1);
-}
-
-/* A wire error (or the teardown) ends the request in flight: its pages stay recorded, the job is answered UNSPEC. */
+/* A wire error (or the teardown) ends the request in flight: a POOL_GIVE's pages stay recorded (the server may hold part of them), the job is answered UNSPEC. */
 static void
 mem_fail(struct gpu_dev *g)
 {
     struct gpu_job *j = g->mq.job;
 
     if (g->mq.ents != NULL) {
-        mem_uncertain(j, g->mq.ents, g->mq.nents, g->mq.bytes);
+        gpu_guest_record(g->mq.ents, g->mq.nents, g->mq.bytes, 1);
         dev_free(g->mq.ents);
         dev_free(g->mq.runs);
     }
@@ -5099,67 +5089,10 @@ do_lkl_size_3d(struct gpu_dev *g, struct gpu_job *j)
     mem_step(g, 0);
 }
 
-/* The entry [addr, addr + len) of a resource's guest pages, cut out of a longer one if need be; NULL: they are not part of it, or there is no memory (*err). */
-static struct vgpu_mem_entry *
-gpu_guest_entry(struct gpu_res *r, u64 addr, u32 len, u32 *err)
-{
-    struct vgpu_mem_entry *out, whole;
-    u32 at, k = 0, before, after;
-
-    for (at = 0; r != NULL && r->gents != NULL && at < r->ngents; at++)
-        if (r->gents[at].addr <= addr && addr + len <= r->gents[at].addr + r->gents[at].length)
-            break;
-    if (r == NULL || r->gents == NULL || at == r->ngents) {
-        *err = VGPU_RESP_ERR_INVALID_PARAMETER;
-        return NULL;
-    }
-    whole = r->gents[at];
-    before = (u32)(addr - whole.addr);
-    after = whole.length - before - len;
-    if (before == 0 && after == 0)
-        return &r->gents[at];
-    out = dev_alloc((unsigned long)(r->ngents + 2) * sizeof(*out));
-    if (out == NULL) {
-        *err = VGPU_RESP_ERR_OUT_OF_MEMORY;
-        return NULL;
-    }
-    for (u32 i = 0; i < at; i++)
-        out[k++] = r->gents[i];
-    if (before != 0)
-        out[k++] = (struct vgpu_mem_entry){ whole.addr, before, 0 };
-    out[k++] = (struct vgpu_mem_entry){ addr, len, 0 };
-    if (after != 0)
-        out[k++] = (struct vgpu_mem_entry){ addr + len, after, 0 };
-    for (u32 i = at + 1; i < r->ngents; i++)
-        out[k++] = r->gents[i];
-    dev_free(r->gents);
-    r->gents = out;
-    r->ngents = k;
-    return &out[at + (before != 0)];
-}
-
-/* The server moved the first half of the entries to the second: the resources' pages and the record follow. */
-static void
-mem_moved(struct gpu_dev *g, const struct vgpu_mem_entry *ents, u32 n)
-{
-    u32 i, err;
-
-    for (i = 0; i < n / 2; i++) {
-        struct vgpu_mem_entry *e = gpu_guest_entry(res_find_blob(g, ents[i].pad), ents[i].addr, ents[i].length, &err);
-
-        gpu_guest_record(&ents[n / 2 + i], 1, ents[i].length, 1);
-        if (e == NULL)
-            continue;                               /* cannot happen, do_lkl_move cut it: both stay recorded */
-        e->addr = ents[n / 2 + i].addr;
-        gpu_guest_record(&ents[i], 1, ents[i].length, 0);
-    }
-}
-
 static void
 mem_step(struct gpu_dev *g, int broken)
 {
     struct gpu_job *j = g->mq.job;
-    const u32 cmd = j->hdr.type == VGPU_CMD_LKL_MOVE ? VT_CMD_GUEST_PAGES_MOVE : VT_CMD_POOL_GIVE;
     u32 st = 0;
     int e = broken ? GB_ECONNRESET : 0;
 
@@ -5175,14 +5108,14 @@ mem_step(struct gpu_dev *g, int broken)
             mem_fail(g);
             return;
         }
-        if (j->hdr.type == VGPU_CMD_LKL_SIZE_3D || st != 0 || g->mq.next == g->mq.nruns)
+        if (j->hdr.type != VGPU_CMD_LKL_POOL_GIVE || st != 0 || g->mq.next == g->mq.nruns)
             break;
         g->mem_conn.fixed.len = 0;                  /* this chunk is answered: the next one goes out */
         {
             struct gpu_hold h;
 
             gpu_hold_begin(g, &h, &g->mem_conn, NULL, g->mq.job);
-            e = vt_runs_chunk_start(g, &g->mem_conn, cmd, &g->mq.chunk, 1, g->mq.runs, g->mq.nruns, g->mq.next, &g->mq.next, 1);
+            e = vt_runs_chunk_start(g, &g->mem_conn, VT_CMD_POOL_GIVE, &g->mq.chunk, 1, g->mq.runs, g->mq.nruns, g->mq.next, &g->mq.next, 1);
             gpu_hold_end(g, &h);
         }
     }
@@ -5203,7 +5136,7 @@ mem_step(struct gpu_dev *g, int broken)
             job_reply(g, j, VGPU_RESP_LKL_SIZE, &out, sizeof(out));
         return;
     }
-    {   /* POOL_GIVE, MOVE */
+    {   /* POOL_GIVE */
         const u32 chunk = g->mq.chunk;
         struct vgpu_mem_entry *ents = g->mq.ents;
         const u32 n = g->mq.nents;
@@ -5214,15 +5147,9 @@ mem_step(struct gpu_dev *g, int broken)
         mem_end(g);
         if (st != 0) {
             if (st == GB_EIO)
-                mem_uncertain(j, ents, n, bytes);       /* the server could not unmap what it placed: never given back */
+                gpu_guest_record(ents, n, bytes, 1);    /* the server could not unmap what it placed: never given back */
             dev_free(ents);
             job_err(g, j, st == GB_EIO ? VGPU_RESP_ERR_UNSPEC : VGPU_RESP_ERR_OUT_OF_MEMORY);
-            return;
-        }
-        if (j->hdr.type == VGPU_CMD_LKL_MOVE) {
-            mem_moved(g, ents, n);
-            dev_free(ents);
-            job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
             return;
         }
         g->pool[chunk].ents = ents;
@@ -5275,48 +5202,6 @@ do_lkl_pool_give(struct gpu_dev *g, struct gpu_job *j)
     g->mq.bytes = bytes;
     e = vt_runs_chunk_start(g, &g->mem_conn, VT_CMD_POOL_GIVE, &g->mq.chunk, 1, runs, nruns, 0, &g->mq.next, 1);
     mem_step(g, e != 0);                            /* a send that failed part-way: uncertain */
-}
-
-/* The guest wants other pages behind parts of its programs' blobs (the memory of a screen image back that it lent to a game).  It has unmapped them; the blobs live until the answer. */
-static void
-do_lkl_move(struct gpu_dev *g, struct gpu_job *j)
-{
-    struct vgpu_lkl_pool cmd;
-    struct vgpu_mem_entry *ents = NULL, *runs = NULL;
-    u32 nruns = 0, err, i, half;
-    u64 bytes = 0;
-    int e;
-
-    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd) || cmd.nr_entries % 2 != 0) {
-        GST_ADD(g, malformed, 1);
-        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
-        return;
-    }
-    half = cmd.nr_entries / 2;
-    err = gpu_guest_entries(g, j, sizeof(cmd), cmd.nr_entries, &ents, &runs, &nruns, &bytes);
-    for (i = 0; err == 0 && i < half; i++) {
-        if (ents[i].length != ents[half + i].length)
-            err = VGPU_RESP_ERR_INVALID_PARAMETER;
-        else
-            (void)gpu_guest_entry(res_find_blob(g, ents[i].pad), ents[i].addr, ents[i].length, &err);
-    }
-    if (err == 0 && mem_conn_get(g) != 0)           /* nothing was sent: nothing moved */
-        err = VGPU_RESP_ERR_OUT_OF_MEMORY;
-    if (err != 0) {
-        dev_free(runs);
-        dev_free(ents);
-        job_err(g, j, err);
-        return;
-    }
-    g->mq.job = j;
-    g->mq.ents = ents;
-    g->mq.runs = runs;
-    g->mq.nents = cmd.nr_entries;
-    g->mq.nruns = nruns;
-    g->mq.chunk = 0;
-    g->mq.bytes = bytes;
-    e = vt_runs_chunk_start(g, &g->mem_conn, VT_CMD_GUEST_PAGES_MOVE, &g->mq.chunk, 1, runs, nruns, 0, &g->mq.next, 1);
-    mem_step(g, e != 0);
 }
 
 /* The server gives a chunk back (it proves nothing of it is mapped any more), for GPU_POOL_ANY one it chooses: *chunk; EBUSY: still in use, the guest keeps it and asks again at the next pool event. */
@@ -6183,7 +6068,6 @@ recheck:
         break;
     case VGPU_CMD_LKL_POOL_GIVE:      mem_region(g, j, do_lkl_pool_give); break;
     case VGPU_CMD_LKL_POOL_TAKE:      mem_region(g, j, do_lkl_pool_take); break;
-    case VGPU_CMD_LKL_MOVE:           mem_region(g, j, do_lkl_move); break;
     case VGPU_CMD_LKL_BACKING_NONE:   do_lkl_backing_none(g, j); break;
     case VGPU_CMD_LKL_PROOFS:         do_lkl_proofs(g, j); break;
     case VGPU_CMD_LKL_CTX_CLOSING:    do_lkl_ctx_closing(g, j); break;

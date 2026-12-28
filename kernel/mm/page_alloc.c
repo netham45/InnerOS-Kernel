@@ -6538,10 +6538,8 @@ static struct folio *lkl_move_target(struct folio *src, unsigned long private)
 			dst = page_folio(page);
 		}
 	}
-	if (!dst && mtc->gfp_mask & __GFP_DIRECT_RECLAIM) {
-		now.gfp_mask = mtc->gfp_mask | __GFP_NOWARN;		/* the place is then not emptied: another one is */
-		dst = alloc_migration_target(src, (unsigned long)&now);
-	}
+	if (!dst && mtc->gfp_mask & __GFP_DIRECT_RECLAIM)
+		dst = alloc_migration_target(src, private);
 	return dst;
 }
 

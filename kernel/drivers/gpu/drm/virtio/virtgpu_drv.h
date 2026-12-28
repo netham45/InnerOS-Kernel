@@ -672,7 +672,6 @@ void virtio_gpu_ticket_done(struct virtio_gpu_tickets *t);
 #define VIRTIO_GPU_CMD_LKL_BACKING_NONE		0x0f05
 #define VIRTIO_GPU_CMD_LKL_PROOFS		0x0f06
 #define VIRTIO_GPU_CMD_LKL_CTX_CLOSING		0x0f07
-#define VIRTIO_GPU_CMD_LKL_MOVE			0x0f08
 #define VIRTIO_GPU_RESP_LKL_SIZE		0x1180
 #define VIRTIO_GPU_RESP_LKL_PROOFS		0x1181
 #define VIRTIO_GPU_RESP_LKL_POOL_CHUNK		0x1182

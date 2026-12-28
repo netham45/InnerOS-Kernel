@@ -16,9 +16,6 @@
  * buffer is at most (size / 2 MiB) + 7 pieces, GPU pages never pin the zone the kernel itself needs, and a block goes back to Linux when its last run is freed.
  * Buffers are 16 KiB multiples (virgl storage: of its SIZE_3D alignment).
  *
- * Moving: a whole block of a Vulkan program's device memory can be replaced by another while the program runs (vgtt_move): nobody maps it, the device stops the GPU for a
- * moment, copies it and maps the other one at the same address (LKL_MOVE).  So the memory kept for screen images can be lent to a game and had back when an image needs it.
- *
  * Freeing: the device answers UNREF of guest-page storage at once; the pages stay the device's until their id comes back in LKL_PROOFS (the GPU can no longer
  * reach them).  An uncertain create (ERR_UNSPEC, no answer) is kept the same way.  Until then the id stays reserved and the pages stay taken.
  *
@@ -70,8 +67,6 @@ static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_BLOCK_DEADLINE	(15 * HZ)			/* a buffer makes room for its blocks this long; then it takes only what is free */
 #define VGTT_BLOCK_LEND		(HZ / 2)			/* a game's block nobody found room for this long comes out of the places for screen images */
 #define VGTT_BUSY_PLACES	8				/* ... which are looked at after so many other places did not empty */
-#define VGTT_EVACUATE_WAIT	HZ				/* longest room is made for the blocks that leave a place (virtio_gpu_gtt_evacuate) */
-#define VGTT_COPY_WAIT		(HZ / 10)			/* longest a move waits for system calls that copy from or to its blocks */
 #define VGTT_SHORT_HOLD		(2 * HZ)			/* games' buffers larger than what was found then wait for no blocks for this long, or until GPU memory is freed */
 #define VGTT_PENDING_YOUNG	(3 * HZ)			/* a freed buffer is "about to come back" this long */
 #define VGTT_RETURN_WAIT	(HZ / 10)			/* ... and for this long a game's buffer waits for it before others are swapped out */
@@ -119,9 +114,6 @@ struct virtio_gpu_gtt {
 	bool cpu_view;		/* the pages are also the object's shmem pages (Venus blob) */
 	bool pended;		/* waiting for its id in LKL_PROOFS */
 	bool window;		/* an image of a Vulkan program's window (virtio_gpu_contig_window) */
-	bool moves;		/* a Vulkan program's device memory: its whole blocks can be moved (vgtt_move) */
-	struct virtio_gpu_object *bo;	/* ... and whose storage it is, while it is on vgtt.movable */
-	struct list_head movable;
 	bool refused;		/* the device answered that it did not map the pages (a create with a ticket): they need no proof */
 	struct vgtt_owner *owner;
 	struct obj_cgroup *objcg;	/* the memory cgroup charged its bytes until they are free (NULL: none) */
@@ -152,7 +144,6 @@ struct vgtt_size {
 struct vgtt_clock {
 	unsigned long start;
 	bool lend;		/* its last block came out of the places for screen images: the next one looks there first */
-	bool moves;		/* the block can be moved out of there again */
 };
 
 static bool vgtt_clock_patient(const struct vgtt_clock *c)
@@ -211,7 +202,6 @@ static struct {
 	spinlock_t lock;		/* the ledger, the pending list */
 	struct vgtt_ledger led;
 	struct list_head pending;	/* storage waiting for LKL_PROOFS, oldest first */
-	struct list_head movable;	/* buffers the device has and whose blocks can be moved */
 	u64 freed_pages;		/* pages ever given back: the waiters' clock */
 	wait_queue_head_t free_wq;
 	struct {			/* a game's buffer was granted, but Linux found blocks for only @found bytes of it */
@@ -526,6 +516,13 @@ static struct page *vgtt_block_alloc(gfp_t gfp)
 	return page;
 }
 
+static void vgtt_block_put(struct page *page)
+{
+	if (virtio_gpu_contig_unlend(page))
+		return;
+	__free_pages(page, VGTT_BLOCK_ORDER);
+}
+
 static void vgtt_clear(unsigned long pfn, unsigned long npages)
 {
 	unsigned long i;
@@ -639,197 +636,11 @@ static bool vgtt_wait_returning(const struct vgtt_clock *clock)
 	return left > 0;
 }
 
-/* ---- moving blocks ---- */
-
-/* Block @at of @bo's storage, whose reference is held: from pfn @from to pfn @to. */
-struct vgtt_move {
-	struct virtio_gpu_object *bo;
-	unsigned long at, from, to;
-};
-
-/*
- * The blocks that can be moved and lie in [@pfn, @pfn + @npages), or with @npages 0 in no area or place: up to @max.  Not among them: those of buffers the device was not seen to
- * have yet, and of buffers that are being freed.
- */
-static unsigned int vgtt_moves_find(unsigned long pfn, unsigned long npages, struct vgtt_move *moves, unsigned int max)
-{
-	struct virtio_gpu_gtt *g;
-	unsigned int n = 0;
-	unsigned long i;
-
-	spin_lock(&vgtt.lock);
-	list_for_each_entry(g, &vgtt.movable, movable) {
-		for (i = 0; i < g->nblks && g->blks[i].kind == VGTT_WHOLE && n < max; i++) {
-			const unsigned long at = g->blks[i].pfn;
-
-			if (npages ? at - pfn >= npages : virtio_gpu_contig_has(at))
-				continue;
-			if (!kref_get_unless_zero(&g->bo->base.base.refcount))
-				break;
-			moves[n++] = (struct vgtt_move){ .bo = g->bo, .at = i, .from = at };
-		}
-		if (n == max)
-			break;
-	}
-	spin_unlock(&vgtt.lock);
-	return n;
-}
-
-static void vgtt_moves_put(struct vgtt_move *moves, unsigned int n)
-{
-	while (n--)
-		drm_gem_object_put(&moves[n].bo->base.base);
-}
-
-/* System calls that copy from or to a program's mapping hold the page meanwhile (lkl_ext_user_ram_page).  Nobody maps the block: none begins. */
-static bool vgtt_block_wait_unused(unsigned long pfn)
-{
-	const unsigned long until = jiffies + VGTT_COPY_WAIT;
-	unsigned long i;
-
-	for (i = 0; i < VGTT_BLOCK_PAGES; i++)
-		while (page_count(pfn_to_page(pfn + i)) != 1) {
-			if (!time_before(jiffies, until))
-				return false;
-			schedule_timeout_uninterruptible(1);
-		}
-	return true;
-}
-
-/* LKL_MOVE: @n blocks, first where they are, each with its resource, then where they go. */
-static int vgtt_move_send(const struct vgtt_move *moves, unsigned int n)
-{
-	struct virtio_gpu_mem_entry *ents = kvcalloc(2 * n, sizeof(*ents), GFP_KERNEL);
-	struct vgtt_cmd_pool cmd = { 0 };
-	struct virtio_gpu_ctrl_hdr resp;
-	unsigned int i;
-	int ret;
-
-	if (!ents)
-		return -ENOMEM;
-	for (i = 0; i < n; i++) {
-		ents[i].addr = cpu_to_le64(PFN_PHYS(moves[i].from));
-		ents[i].length = cpu_to_le32(VGTT_BLOCK);
-		ents[i].padding = cpu_to_le32(moves[i].bo->hw_res_handle);
-		ents[n + i].addr = cpu_to_le64(PFN_PHYS(moves[i].to));
-		ents[n + i].length = cpu_to_le32(VGTT_BLOCK);
-	}
-	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_LKL_MOVE);
-	cmd.nr_entries = cpu_to_le32(2 * n);
-	ret = virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), ents, 2 * n, &resp, sizeof(resp), NULL);
-	return ret ? ret : vgtt_answer_errno(le32_to_cpu(resp.type));
-}
-
-/*
- * Moves blocks (vgtt_moves_find) while their program and the GPU go on.  The buffers stay locked: a program that touches one waits in its page fault.  0: all are at .to, and .from
- * is the caller's.  -EIO, -ETIMEDOUT: the device may have either, none may be used again.  Any other error: nothing was moved, .to is the caller's.  A worker only: a program that is
- * killed would leave before the answer.
- */
-static int vgtt_move(struct vgtt_move *moves, unsigned int n)
-{
-	struct address_space *mapping = vgtt.vgdev->ddev->anon_inode->i_mapping;
-	struct drm_gem_object **objs = kvcalloc(n, sizeof(*objs), GFP_KERNEL);
-	struct ww_acquire_ctx ctx;
-	unsigned int i, nobjs = 0;
-	unsigned long k;
-	int ret;
-
-	if (!objs)
-		return -ENOMEM;
-	for (i = 0; i < n; i++)
-		if (!i || moves[i].bo != moves[i - 1].bo)	/* a buffer's blocks come together */
-			objs[nobjs++] = &moves[i].bo->base.base;
-	ret = drm_gem_lock_reservations(objs, nobjs, &ctx);
-	if (ret)
-		goto out;
-	for (i = 0; i < n && !ret; i++) {
-		const struct drm_gem_shmem_object *shmem = &moves[i].bo->base;
-
-		if (shmem->vmap_use_count || shmem->sgt || moves[i].bo->gtt->blks[moves[i].at].pfn != moves[i].from)
-			ret = -EBUSY;
-	}
-	if (ret)
-		goto unlock;
-	for (i = 0; i < nobjs; i++)
-		drm_vma_node_unmap(&objs[i]->vma_node, mapping);
-	for (i = 0; i < n && !ret; i++)
-		if (!vgtt_block_wait_unused(moves[i].from))
-			ret = -EBUSY;
-	if (!ret)
-		ret = vgtt_move_send(moves, n);
-	if (ret)
-		goto unlock;
-	for (i = 0; i < n; i++) {
-		struct page **pages = moves[i].bo->base.pages + moves[i].at * VGTT_BLOCK_PAGES;	/* whole blocks are a buffer's first */
-		struct virtio_gpu_gtt *g = moves[i].bo->gtt;
-
-		for (k = 0; k < VGTT_BLOCK_PAGES; k++)
-			pages[k] = pfn_to_page(moves[i].to + k);
-		spin_lock(&vgtt.lock);
-		g->blks[moves[i].at].pfn = moves[i].to;
-		vgtt.led.pieces -= g->npieces;
-		g->npieces = vgtt_walk(g->blks, g->nblks, NULL);
-		vgtt.led.pieces += g->npieces;
-		spin_unlock(&vgtt.lock);
-	}
-unlock:
-	drm_gem_unlock_reservations(objs, nobjs, &ctx);
-out:
-	kvfree(objs);
-	return ret;
-}
-
-static void vgtt_block_put(struct page *page)
-{
-	if (virtio_gpu_contig_unlend(page))
-		return;
-	__free_pages(page, VGTT_BLOCK_ORDER);
-}
-
-struct vgtt_move_work {
-	struct work_struct work;
-	struct vgtt_move move;
-	int ret;
-};
-
-static void vgtt_move_one(struct work_struct *work)
-{
-	struct vgtt_move_work *w = container_of(work, struct vgtt_move_work, work);
-
-	w->ret = vgtt_move(&w->move, 1);
-}
-
-/*
- * @lent, a block of a place for screen images, is for something that cannot be moved out of there again: a block small buffers share, a virgl resource.  A game's block that can
- * takes it, and this one gets that one's.  NULL: there is none, or the GPU did not stop.
- */
-static struct page *vgtt_block_exchange(struct page *lent)
-{
-	struct vgtt_move_work w = { .ret = -ENOENT };
-	struct page *page = NULL;
-
-	if (vgtt_moves_find(0, 0, &w.move, 1)) {
-		w.move.to = page_to_pfn(lent);
-		INIT_WORK_ONSTACK(&w.work, vgtt_move_one);
-		queue_work(system_unbound_wq, &w.work);
-		flush_work(&w.work);
-		destroy_work_on_stack(&w.work);
-		vgtt_moves_put(&w.move, 1);
-	}
-	if (!w.ret)
-		page = pfn_to_page(w.move.from);
-	else if (!vgtt_failure_keeps_pages(w.ret))
-		vgtt_block_put(lent);
-	return page;
-}
-
 /* A block of the areas and places kept for screen images (virtio_gpu_contig_lend).  Once one took a search to get there, the rest of its buffer looks there first. */
 static struct page *vgtt_block_lend(struct vgtt_clock *clock, bool last)
 {
 	struct page *page = virtio_gpu_contig_lend(last);
 
-	if (page && !clock->moves)
-		page = vgtt_block_exchange(page);
 	WRITE_ONCE(clock->lend, page && last);
 	return page;
 }
@@ -1040,56 +851,6 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 	return page;
 }
 
-/* Which of the @nblocks 2 MiB blocks from @start on can be moved: their bits in @map. */
-void virtio_gpu_gtt_movable(unsigned long start, unsigned long nblocks, unsigned long *map)
-{
-	struct virtio_gpu_gtt *g;
-	unsigned long i;
-
-	spin_lock(&vgtt.lock);
-	list_for_each_entry(g, &vgtt.movable, movable)
-		for (i = 0; i < g->nblks && g->blks[i].kind == VGTT_WHOLE; i++) {
-			const unsigned long at = (g->blks[i].pfn - start) >> VGTT_BLOCK_ORDER;
-
-			if (at < nblocks)
-				__set_bit(at, map);
-		}
-	spin_unlock(&vgtt.lock);
-}
-
-/*
- * The blocks in [@pfn, @pfn + @npages) that can be moved go to other memory, all or none; so much is made free first, as for a buffer of the desktop's.  Nothing new comes into that
- * range.  The screens' worker only.
- */
-int virtio_gpu_gtt_evacuate(unsigned long pfn, unsigned long npages)
-{
-	const unsigned int max = npages >> VGTT_BLOCK_ORDER;
-	struct vgtt_move *moves = kvcalloc(max, sizeof(*moves), GFP_KERNEL);
-	struct vgtt_clock clock = { .start = jiffies - VGTT_BLOCK_DEADLINE + VGTT_EVACUATE_WAIT };
-	unsigned int n, ready, i;
-	int ret = 0;
-
-	if (!moves)
-		return -ENOMEM;
-	n = vgtt_moves_find(pfn, npages, moves, max);
-	for (ready = 0; ready < n; ready++) {
-		struct page *page = vgtt_block_get(VGTT_SCREENS, false, &clock);
-
-		if (!page)
-			break;
-		moves[ready].to = page_to_pfn(page);
-	}
-	if (ready < n)
-		ret = -ENOMEM;
-	else if (n)
-		ret = vgtt_move(moves, n);
-	for (i = 0; i < ready && !vgtt_failure_keeps_pages(ret); i++)
-		vgtt_block_put(pfn_to_page(ret ? moves[i].to : moves[i].from));
-	vgtt_moves_put(moves, n);
-	kvfree(moves);
-	return ret;
-}
-
 static bool vgtt_sblk_less(struct rb_node *a, const struct rb_node *b)
 {
 	return rb_entry(a, struct vgtt_sblk_node, rb)->pfn < rb_entry(b, struct vgtt_sblk_node, rb)->pfn;
@@ -1137,13 +898,10 @@ static struct vgtt_sblk *vgtt_sub_alloc(unsigned int order, enum vgtt_class cls,
 	spin_unlock(&vgtt.sub_lock);
 
 	if (!s) {
-		struct vgtt_clock shared = *clock;
-
 		s = kzalloc(sizeof(*s), GFP_KERNEL);
 		if (!s)
 			return NULL;
-		shared.moves = false;		/* others will have parts of it */
-		page = vgtt_block_get(cls, false, &shared);
+		page = vgtt_block_get(cls, false, clock);
 		if (!page) {
 			kfree(s);
 			return NULL;
@@ -1226,7 +984,7 @@ static void vgtt_alloc_together(struct virtio_gpu_gtt *g, struct vgtt_clock *clo
  */
 static int vgtt_alloc_scattered(struct virtio_gpu_gtt *g)
 {
-	struct vgtt_clock clock = { .start = jiffies, .moves = g->moves };
+	struct vgtt_clock clock = { .start = jiffies };
 
 	if (g->cls == VGTT_GAME && vgtt_short_of(g->bytes))
 		clock.start -= VGTT_BLOCK_DEADLINE;
@@ -1343,7 +1101,6 @@ static int vgtt_begin(u64 bytes, enum vgtt_class cls, struct virtio_gpu_gtt **ou
 	g->owner = owner;
 	g->objcg = objcg;
 	INIT_LIST_HEAD(&g->pend);
-	INIT_LIST_HEAD(&g->movable);
 	*out = g;
 	return 0;
 
@@ -1396,9 +1153,9 @@ static int vgtt_finish(struct virtio_gpu_gtt *g)
 
 /*
  * @bytes (a multiple of 16 KiB) of cleared guest pages for class @cls.  A buffer for @screen (@bytes is then a multiple of 2 MiB) is one physically contiguous piece
- * of its own areas if one can be had, and like any other otherwise.  @moves: its owner lets its blocks be moved later (vgtt_movable).
+ * of its own areas if one can be had, and like any other otherwise.
  */
-static int vgtt_alloc(u64 bytes, enum vgtt_class cls, enum vgtt_screen screen, bool moves, struct virtio_gpu_gtt **out)
+static int vgtt_alloc(u64 bytes, enum vgtt_class cls, enum vgtt_screen screen, struct virtio_gpu_gtt **out)
 {
 	unsigned long npages = bytes >> PAGE_SHIFT, pfn = virtio_gpu_contig_get(screen, npages);
 	struct virtio_gpu_gtt *g;
@@ -1413,7 +1170,6 @@ static int vgtt_alloc(u64 bytes, enum vgtt_class cls, enum vgtt_screen screen, b
 			virtio_gpu_contig_put(pfn, npages);
 		return ret;
 	}
-	g->moves = moves;
 	if (pfn) {
 		vgtt_clear(pfn, npages);
 		vgtt_blk_add(g, pfn, npages, VGTT_CONTIG, NULL);
@@ -1522,27 +1278,11 @@ static void vgtt_create_late(struct virtio_gpu_device *vgdev, const struct virti
 	virtio_gpu_resource_id_put(vgdev, id);
 }
 
-/* The device has @bo's storage: its blocks can be moved from now on, if they may be. */
-static void vgtt_movable(struct virtio_gpu_object *bo)
-{
-	struct virtio_gpu_gtt *g = bo->gtt;
-
-	if (!g->moves)
-		return;
-	spin_lock(&vgtt.lock);
-	g->bo = bo;
-	list_add_tail(&g->movable, &vgtt.movable);
-	spin_unlock(&vgtt.lock);
-}
-
 /* UNREF of @bo was answered (or could not be sent): its storage waits for its proof.  Called from virtio_gpu_cleanup_object; bo's id stays reserved. */
 void virtio_gpu_gtt_release(struct virtio_gpu_object *bo)
 {
 	struct virtio_gpu_gtt *g = bo->gtt;
 
-	spin_lock(&vgtt.lock);
-	list_del_init(&g->movable);
-	spin_unlock(&vgtt.lock);
 	bo->gtt = NULL;
 	if (g->cpu_view) {
 		struct drm_gem_shmem_object *shmem = &bo->base;
@@ -1867,7 +1607,6 @@ static void vgtt_blob_answered(struct virtio_gpu_device *vgdev, struct virtio_gp
 
 	if (!ret) {
 		virtio_gpu_tickets_add(tickets, le32_to_cpu(resp->tickets), le32_to_cpu(resp->first), le32_to_cpu(resp->units));
-		vgtt_movable(bo);
 	} else {
 		bo->created = false;	/* no UNREF: the device has no such resource */
 		bo->gtt->refused = !vgtt_failure_keeps_pages(ret);
@@ -1917,7 +1656,7 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 	window = vgtt_window_blob(params);
 	if (window)
 		virtio_gpu_contig_window(true);
-	ret = vgtt_alloc(size, cls, vgtt_screen_blob(vgdev, params), cls == VGTT_GAME, &g);
+	ret = vgtt_alloc(size, cls, vgtt_screen_blob(vgdev, params), &g);
 	if (ret) {
 		if (window)
 			virtio_gpu_contig_window(false);
@@ -1983,8 +1722,6 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 			drm_gem_object_put(&bo->base.base);
 			return ret;
 		}
-	} else {
-		vgtt_movable(bo);
 	}
 	*bo_ptr = bo;
 	return 0;
@@ -2138,7 +1875,7 @@ int virtio_gpu_gtt_storage_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu
 	screen = vgtt_screen_user(vgdev, params);
 	if (screen)
 		piece = VGTT_BLOCK;		/* VideoOut shows it in place: 2 MiB aligned and sized */
-	return vgtt_alloc(round_up(bytes, piece), params->venus ? VGTT_GAME : VGTT_DESKTOP, screen, false, gtt_ptr);
+	return vgtt_alloc(round_up(bytes, piece), params->venus ? VGTT_GAME : VGTT_DESKTOP, screen, gtt_ptr);
 }
 
 /*
@@ -2381,7 +2118,6 @@ int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev)
 	spin_lock_init(&vgtt.lock);
 	vgtt.short_of.until = jiffies;
 	INIT_LIST_HEAD(&vgtt.pending);
-	INIT_LIST_HEAD(&vgtt.movable);
 	init_waitqueue_head(&vgtt.free_wq);
 	spin_lock_init(&vgtt.sub_lock);
 	for (i = 0; i < VGTT_BUDDY_ORDERS - 1; i++)

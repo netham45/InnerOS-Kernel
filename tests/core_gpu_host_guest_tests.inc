@@ -298,60 +298,6 @@ static void test_guest_blob_async(void)
     check_baseline("guest-blob-async");
 }
 
-/* The guest puts other pages behind parts of blobs in use (LKL_MOVE): the record and the blob follow, a refusal changes nothing, and an uncertain answer keeps both. */
-static void test_guest_move(void)
-{
-    struct ment e, m[260];
-    u32 ids[4], n = 0, i;
-    u8 *buf;
-
-    srv_reset();
-    CHECK(gpu_up(&GC_DEFAULT) == 0);
-    CHECK(c_ctx_create(1, 4) == VR_OK);
-    buf = ram_alloc(600 * GUEST_UNIT, GUEST_UNIT);
-    memset(buf, 0x11, 600 * GUEST_UNIT);
-    memset(buf + 3 * GUEST_UNIT, 0x22, GUEST_UNIT);
-#define UNIT_AT(k) ((u64)(unsigned long)(buf + (u64)(k) * GUEST_UNIT))
-#define MOVE_OF(slot, from, id, half, to) do { m[slot] = (struct ment){ UNIT_AT(from), GUEST_UNIT, id }; m[(half) + (slot)] = (struct ment){ UNIT_AT(to), GUEST_UNIT, 0 }; } while (0)
-    e = (struct ment){ UNIT_AT(0), 8 * GUEST_UNIT, 0 };
-    CHECK(c_blob_pages(1, 50, 0, 9, 8 * GUEST_UNIT, &e, 1, NULL) == VR_OK);
-    e.addr = UNIT_AT(8);
-    CHECK(c_blob_pages(1, 51, 0, 10, 8 * GUEST_UNIT, &e, 1, NULL) == VR_OK && guest_bytes() == 16 * GUEST_UNIT);
-    /* the middle of one, the end of the other */
-    MOVE_OF(0, 3, 50, 2, 20);
-    MOVE_OF(1, 15, 51, 2, 22);
-    CHECK(c_pool(VC_MOVE, 0, m, 4) == VR_OK && G.moves == 1 && G.last_first == 0x22222222u && guest_bytes() == 16 * GUEST_UNIT);
-    CHECK(c_pool(VC_MOVE, 0, m, 4) == VR_BAD_PARAM && G.moves == 1);                  /* they are not there any more */
-    CHECK(c_pool(VC_MOVE, 0, m, 3) == VR_BAD_PARAM && G.moves == 1);
-    MOVE_OF(0, 20, 50, 1, 3);
-    CHECK(c_pool(VC_MOVE, 0, m, 2) == VR_OK && G.moves == 2);                         /* back again */
-    MOVE_OF(0, 9, 50, 1, 24);
-    CHECK(c_pool(VC_MOVE, 0, m, 2) == VR_BAD_PARAM && G.moves == 2);                  /* the other blob's page */
-    MOVE_OF(0, 3, 50, 1, 20);
-    GSET(create_status, EAGAIN);
-    CHECK(c_pool(VC_MOVE, 0, m, 2) == VR_OOM && guest_bytes() == 16 * GUEST_UNIT);    /* the GPU did not come to rest: nothing moved */
-    CHECK(c_pool(VC_MOVE, 0, m, 2) == VR_OK && G.moves == 3);
-    /* more than one chunk on the wire, while a chunk of the pool waits for the same connection */
-    e = (struct ment){ UNIT_AT(30), 130 * GUEST_UNIT, 0 };
-    CHECK(c_blob_pages(1, 52, 0, 11, 130 * GUEST_UNIT, &e, 1, NULL) == VR_OK);
-    for (i = 0; i < 130; i++)
-        MOVE_OF(i, 30 + i, 52, 130, 200 + 2 * i);
-    CHECK(c_pool(VC_MOVE, 0, m, 260) == VR_OK && G.moves == 4 && guest_bytes() == 146 * GUEST_UNIT);
-    GSET(create_status, EIO);
-    MOVE_OF(0, 1, 50, 1, 25);
-    CHECK(c_pool(VC_MOVE, 0, m, 2) == VR_UNSPEC && guest_bytes() == 147 * GUEST_UNIT);
-#undef MOVE_OF
-#undef UNIT_AT
-    for (i = 50; i < 53; i++)
-        CHECK(c_res(VC_UNREF, 0, i) == VR_OK);
-    proofs_wait(ids, &n, 3, 3000);
-    CHECK(n == 3 && guest_bytes() == GUEST_UNIT);                                     /* what may be in either place is never the guest's again */
-    CHECK(c_ctx_destroy(1) == VR_OK);
-    gpu_down();
-    CHECK(guest_bytes() == 0);
-    check_baseline("guest-move");
-}
-
 /* R8: a program frees a buffer while the server maps its next one (the context's connection owes that answer for 600 ms).  The guest's UNREF is answered at once (it would otherwise sit in the
  * control queue behind every create of that program); the server gets the RESOURCE_UNREF once the connection is free, and the pages come back through LKL_PROOFS after it. */
 static void test_guest_unref_beside_create(void)

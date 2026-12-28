@@ -382,7 +382,6 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "zc_cache") == 0) RUN(test_zc_cache);
     if (only == NULL || strcmp(only, "virgl_hold_unbacked_transfer") == 0) RUN(test_virgl_hold_unbacked_transfer);
     if (only == NULL || strcmp(only, "guest_pool") == 0) RUN(test_guest_pool);
-    if (only == NULL || strcmp(only, "guest_move") == 0) RUN(test_guest_move);
     if (only == NULL || strcmp(only, "guest_param_required") == 0) RUN(test_guest_param_required);
     if (only == NULL || strcmp(only, "guest_venus_blob") == 0) RUN(test_guest_venus_blob);
     if (only == NULL || strcmp(only, "guest_blob_async") == 0) RUN(test_guest_blob_async);

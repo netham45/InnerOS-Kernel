@@ -12,8 +12,7 @@ static struct {
     u64 heap, glvram;
     u64 size_bytes;                              /* SIZE_3D answer (0: width * height * 4 rounded to 64 KiB) */
     u32 size_align;
-    int create_status;                           /* forced errno of the next BLOB_PAGES / CREATE_GLOBAL_STORAGE / POOL_GIVE / GUEST_PAGES_MOVE final chunk */
-    int moves;                                   /* GUEST_PAGES_MOVE sets done */
+    int create_status;                           /* forced errno of the next BLOB_PAGES / CREATE_GLOBAL_STORAGE / POOL_GIVE final chunk */
     int proof_pending;                           /* Venus BACKING proofs answered PENDING this many more times (-1: for ever) */
     int proof_refuse;                            /* the next Venus BACKING proof answers REFUSED */
     u32 pool_wanted;
@@ -236,7 +235,7 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
     u32 r[4] = { 0, 0, 0, 0 }, st = 0;
     int last = 0;
 
-    if (cmd == 0x120 || cmd == 0x121 || cmd == 0x124 || cmd == 0x125 || cmd == 0x127 || cmd == 0x12B || (cmd == 0x110 && n == 4 && p[0] >= 6 && p[0] <= 8) ||
+    if (cmd == 0x120 || cmd == 0x121 || cmd == 0x124 || cmd == 0x125 || cmd == 0x127 || (cmd == 0x110 && n == 4 && p[0] >= 6 && p[0] <= 8) ||
         (cmd == 0x129 && n >= 5 && p[2] >= 6 && p[2] <= 8))
         srv_guest_hide(c);
 
@@ -380,23 +379,6 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             G.pool[p[0]] = c->pending_bytes;
             G.mapped += c->pending_bytes;
         }
-        pthread_mutex_unlock(&S.mu);
-        r[0] = st;
-        srv_reply(c, cmd, r, 1);
-        return 1;
-    }
-    case 0x12B: {                                /* GUEST_PAGES_MOVE [0, total, start, k, runs] -> [errno] per chunk */
-        if (!c->version_ok || n < 4 || p[0] != 0)
-            return 0;
-        srv_mem_delay();
-        pthread_mutex_lock(&S.mu);
-        st = srv_runs_chunk(c, p, n, 1, &last);
-        if (st == 0 && last && G.create_status != 0) {
-            st = (u32)G.create_status;
-            G.create_status = 0;
-        }
-        if (st == 0 && last)
-            G.moves += c->pending_bytes % 2 == 0;
         pthread_mutex_unlock(&S.mu);
         r[0] = st;
         srv_reply(c, cmd, r, 1);
