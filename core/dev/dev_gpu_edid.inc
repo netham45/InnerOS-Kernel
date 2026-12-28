@@ -15,10 +15,14 @@
  *   - our own identity   the desktop (KWin) labels a display "<maker> <name>", the maker being the pnp.ids name, else the text of a 0xfe descriptor, else the three letters.  To be
  *                        labelled "InnerOS" alone the maker code is one nobody has ("NOS") and descriptor 2 is a blank 0xfe text; detailed timing 2 then moves, unchanged, to the
  *                        extension.  (edid-decode --check reports that blank text; a text it accepts would be shown.)
- * Physical size 600 mm wide (the aspect of the mode gives the height) so the guest's DPI stays near 90-120 whatever the pixel size.
+ * Physical size 580 mm wide (the aspect of the mode gives the height).  The number is ours: the desktop makes its scale of it, and KWin gives a new 3840x2160 display 175 %, any smaller
+ * one 100 %.  At 175 % the logical height 1234 is 2160 pixels again.  At 170 %, which 600 mm gave, 1271 are 2161: KWin makes a Proton game's fullscreen window of them, and Xwayland, which
+ * hands on a game's picture only when the window has exactly its size, copies every frame.  A display the desktop already has a setting
+ * for keeps its scale, also one the desktop picked itself.
  * Pure function of (w, h, mhz, identity): the mode changes (lkl_dev_gpu_display, the presenter's configure) raise the DISPLAY config event, after which the Linux driver fetches the EDID again.
  */
 #define EDID_LEN 128u
+#define EDID_WIDTH_MM 580u
 
 #define EDID_60HZ  60000u                                        /* mHz */
 #define EDID_HIGH  100000u                                       /* from here on a display is "120 Hz" */
@@ -62,7 +66,7 @@ edid_dtd(u8 *d, u32 w, u32 h, u32 mhz)
 
     if (clk > 65535u)
         clk = 65535u;
-    hmm = 600u;
+    hmm = EDID_WIDTH_MM;
     vmm = (u32)((u64)hmm * h / w);
     d[0] = (u8)clk;
     d[1] = (u8)(clk >> 8);
@@ -213,7 +217,7 @@ gpu_edid_build(u8 *out, u32 w, u32 h, u32 mhz, const char *identity)
     static const struct { u16 hres; u8 aspect; } std[8] = {
         { 1920, 3 }, { 1280, 3 }, { 1600, 3 }, { 1680, 0 }, { 1280, 0 }, { 1440, 0 }, { 1024, 1 }, { 800, 1 } };
     u32 i, area = w * h, second = 0xffffffffu, len = EDID_LEN;
-    u32 vmm = (u32)((u64)600u * h / w);
+    u32 vmm = (u32)((u64)EDID_WIDTH_MM * h / w);
     u32 cmx;
 
     for (i = 0; i < EDID_LEN; i++)
@@ -229,7 +233,7 @@ gpu_edid_build(u8 *out, u32 w, u32 h, u32 mhz, const char *identity)
     out[18] = 1;                                                     /* EDID 1.4 */
     out[19] = 4;
     out[20] = 0xa2;                                                  /* digital, 8 bits per colour, HDMI-a */
-    out[21] = 60;                                                    /* cm */
+    out[21] = EDID_WIDTH_MM / 10u;                                   /* cm */
     cmx = (vmm + 5u) / 10u;
     out[22] = (u8)(cmx > 255u ? 255u : cmx);
     out[23] = 120;                                                   /* gamma 2.2 */

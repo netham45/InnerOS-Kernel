@@ -1,7 +1,9 @@
 /* Run by tests/gpu_display_host.py.
  * Host test of the scanout EDID generator (core/dev/dev_gpu_edid.inc): an independent decoder checks the 128-byte EDID 1.4 block for every mode the scanout can have (header, checksum, version, the preferred detailed
  * timing = the mode at 59-60 Hz, the second timing strictly smaller, the range limits cover the native line rate and pixel clock, the monitor name, the standard timings decode, no descriptor overlaps). */
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -91,7 +93,7 @@ static void check_mode(u32 w, u32 h)
     CHECK(hz > 59.0 && hz <= 60.001);                                           /* 60 Hz (the clock is rounded down to CVT's 0.25 MHz) */
     CHECK(t.hb == 160 && t.hf == 48 && t.hs == 32);                             /* reduced blanking */
     CHECK(t.vf == 3 && t.vs >= 4 && t.vs <= 10 && t.vb >= t.vf + t.vs + 6);
-    CHECK(t.hmm == 600 && t.vmm >= 1 && t.vmm * w >= 600u * h - w && t.vmm * w <= 600u * h);   /* the physical size follows the aspect */
+    CHECK(t.hmm == 580 && t.vmm >= 1 && t.vmm * w >= 580u * h - w && t.vmm * w <= 580u * h);   /* the physical size follows the aspect */
     CHECK(t.clk_khz <= 655350u);
     /* the blank text descriptor: what keeps a maker's code out of the desktop's label */
     CHECK(e[72] == 0 && e[73] == 0 && e[72 + 3] == 0xfe && memcmp(&e[72 + 5], "\n            ", 13) == 0);
@@ -122,8 +124,33 @@ static void check_mode(u32 w, u32 h)
     CHECK(e[38] == 209 && e[39] == 0xc0);                                       /* 1920x1080 16:9 */
 }
 
+/* The scale KWin 6.8 gives a display it has no setting for (OutputConfigurationStore::chooseScale: 96 dots an inch, in steps of 5 %, 100 % below 120 %), and the size it gives a Proton
+ * game's fullscreen window there: the display's, in whole logical pixels (X11Window::fullscreenMonitorsArea), times the scale.  One line more, and Xwayland copies every frame. */
+static void check_desktop_scale(u32 w, u32 h, double want)
+{
+    u8 e[256];
+    struct dtd t;
+    double x, y, scale;
+
+    gpu_edid_build(e, w, h, 0, NULL);
+    CHECK(dec_dtd(&e[54], &t) == 1);
+    x = w / (t.hmm / 25.4) / 96;
+    y = h / (t.vmm / 25.4) / 96;
+    CHECK((int)e[21] == (int)t.hmm / 10 && abs((int)e[22] * 10 - (int)t.vmm) <= 5);           /* both sizes are the same one */
+    scale = round((x < y ? x : y) * 20) / 20;
+    if (scale < 1.2)
+        scale = 1;
+    CHECK(fabs(scale - want) < 1e-9);
+    CHECK(round(round(w / scale) * scale) == w && round(round(h / scale) * scale) == h);
+}
+
 int main(void)
 {
+    /* the console's modes */
+    check_desktop_scale(3840, 2160, 1.75);
+    check_desktop_scale(2560, 1440, 1);
+    check_desktop_scale(1920, 1080, 1);
+    check_desktop_scale(1280, 720, 1);
     static const u32 modes[][2] = { { 3840, 2160 }, { 2560, 1440 }, { 1920, 1080 }, { 1920, 1200 }, { 1680, 1050 }, { 1600, 900 }, { 1366, 768 }, { 1280, 1024 }, { 1280, 720 }, { 1024, 768 },
                                     { 800, 600 }, { 640, 480 }, { 1920, 540 }, { 3840, 1600 }, { 1024, 600 } };
     unsigned i;

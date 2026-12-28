@@ -119,8 +119,14 @@ static int virtio_gpu_plane_atomic_check(struct drm_plane *plane,
 	if (ret || is_cursor || !new_plane_state->visible)
 		return ret;
 	/*
-	 * LKL: a Vulkan program's image is in the display's tiled layout on the host, whatever stride the guest was told: it is shown whole or not at all.
-	 * Refused here, the compositor draws it instead; refused by the host later, the screen would stay as it was.
+	 * LKL: the host shows an image from its first pixel on.  A picture larger than the mode is fine: what is over the display's edge isn't shown
+	 * (virtio_gpu_primary_plane_update).  Refused here, the compositor draws it instead; refused by the host later, the screen would stay as it was.
+	 */
+	if (!gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->guest_blob &&
+	    (new_plane_state->src.x1 >> 16 || new_plane_state->src.y1 >> 16))
+		return -EINVAL;
+	/*
+	 * LKL: a Vulkan program's image is in the display's tiled layout on the host, whatever stride the guest was told: only all of it goes on the plane.
 	 */
 	if (gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->host3d_blob &&
 	    (new_plane_state->src_x || new_plane_state->src_y ||
@@ -217,7 +223,7 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
 	struct virtio_gpu_output *output = NULL;
 	struct drm_crtc_state *crtc_state;
 	struct virtio_gpu_object *bo;
-	struct drm_rect rect;
+	struct drm_rect rect, src, old_src;
 	bool rebind;
 
 	if (plane->state->crtc)
@@ -241,11 +247,14 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
 	rebind = crtc_state &&
 		(!drm_atomic_get_old_crtc_state(state, plane->state->crtc)->active ||
 		 drm_atomic_crtc_needs_modeset(crtc_state));
+	/*
+	 * LKL: what of the framebuffer is on the display, not all the compositor put on the plane: KWin's fullscreen windows are a line higher than the
+	 * display at some scales, and the host would fit all of it to the display, a line's worth smaller and blurred.
+	 */
+	drm_rect_fp_to_int(&src, &plane->state->src);
+	drm_rect_fp_to_int(&old_src, &old_state->src);
 	if (rebind) {
-		rect.x1 = plane->state->src_x >> 16;
-		rect.y1 = plane->state->src_y >> 16;
-		rect.x2 = rect.x1 + (plane->state->src_w >> 16);
-		rect.y2 = rect.y1 + (plane->state->src_h >> 16);
+		rect = src;
 	} else if (!drm_atomic_helper_damage_merged(old_state, plane->state, &rect)) {
 		return;
 	}
@@ -254,36 +263,24 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
 	if (bo->dumb)
 		virtio_gpu_update_dumb_bo(vgdev, plane->state, &rect);
 
-	if (plane->state->fb != old_state->fb ||
-	    plane->state->src_w != old_state->src_w ||
-	    plane->state->src_h != old_state->src_h ||
-	    plane->state->src_x != old_state->src_x ||
-	    plane->state->src_y != old_state->src_y ||
-	    rebind) {
+	if (plane->state->fb != old_state->fb || !drm_rect_equals(&src, &old_src) || rebind) {
 		DRM_DEBUG("handle 0x%x, crtc %dx%d+%d+%d, src %dx%d+%d+%d\n",
 			  bo->hw_res_handle,
 			  plane->state->crtc_w, plane->state->crtc_h,
 			  plane->state->crtc_x, plane->state->crtc_y,
-			  plane->state->src_w >> 16,
-			  plane->state->src_h >> 16,
-			  plane->state->src_x >> 16,
-			  plane->state->src_y >> 16);
+			  drm_rect_width(&src), drm_rect_height(&src), src.x1, src.y1);
 
 		if (bo->host3d_blob || bo->guest_blob) {
 			virtio_gpu_cmd_set_scanout_blob
 						(vgdev, output->index, bo,
 						 plane->state->fb,
-						 plane->state->src_w >> 16,
-						 plane->state->src_h >> 16,
-						 plane->state->src_x >> 16,
-						 plane->state->src_y >> 16);
+						 drm_rect_width(&src), drm_rect_height(&src),
+						 src.x1, src.y1);
 		} else {
 			virtio_gpu_cmd_set_scanout(vgdev, output->index,
 						   bo->hw_res_handle,
-						   plane->state->src_w >> 16,
-						   plane->state->src_h >> 16,
-						   plane->state->src_x >> 16,
-						   plane->state->src_y >> 16);
+						   drm_rect_width(&src), drm_rect_height(&src),
+						   src.x1, src.y1);
 		}
 	}
 

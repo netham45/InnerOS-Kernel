@@ -9,5 +9,5 @@ ROOT = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as d:
     for name in ('gpu_edid_host', 'virtgpu_vblank_host'):
         subprocess.run(['gcc', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-std=gnu11', '-fsanitize=address,undefined', '-fno-sanitize-recover', str(ROOT / f'tests/{name}.c'),
-                        '-o', f'{d}/{name}'], check=True)
+                        '-o', f'{d}/{name}', '-lm'], check=True)
         subprocess.run([f'{d}/{name}'], check=True, timeout=60)
