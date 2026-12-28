@@ -54,6 +54,35 @@ J
 n=dg$RANDOM; q=$(command -v qdbus6 || command -v qdbus-qt6 || command -v qdbus)
 $q org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript /tmp/dg-windows.js $n; $q org.kde.KWin /Scripting org.kde.kwin.Scripting.start; sleep 1; $q org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript $n'''
 
+# The names of all windows on the X server. The desktop starts Steam by itself, and its window comes a minute later in front of whatever is there.
+NAMES = r'''import ctypes as C
+x = C.CDLL('libX11.so.6'); W = C.c_ulong; P = C.c_void_p
+x.XOpenDisplay.restype = P; x.XDefaultRootWindow.restype = W; x.XDefaultRootWindow.argtypes = [P]
+x.XQueryTree.argtypes = [P, W, C.POINTER(W), C.POINTER(W), C.POINTER(C.POINTER(W)), C.POINTER(C.c_uint)]; x.XFetchName.argtypes = [P, W, C.POINTER(C.c_char_p)]
+quiet = C.CFUNCTYPE(C.c_int, P, P)(lambda a, b: 0); x.XSetErrorHandler(quiet)          # a window may go while it is looked at
+d = x.XOpenDisplay(None)
+def walk(w):
+    name, a, b, c, n = C.c_char_p(), W(), W(), C.POINTER(W)(), C.c_uint()
+    if x.XFetchName(d, w, C.byref(name)) and name.value:
+        print(name.value.decode(errors='replace'))
+    if x.XQueryTree(d, w, C.byref(a), C.byref(b), C.byref(c), C.byref(n)):
+        for i in range(n.value):
+            walk(c[i])
+walk(x.XDefaultRootWindow(d))
+'''
+
+
+def steam_is_up(seconds=150):
+    """Waits for Steam's sign-in window. Over a game that already runs, it makes the desktop draw the whole screen again: no frame goes to the display itself."""
+    subprocess.run([*SSH, 'cat > /tmp/dg-names.py'], input=NAMES.encode(), timeout=30, check=True)
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if 'Sign in to Steam' in (guest('python3 /tmp/dg-names.py', 30) or ''):
+            return True
+        time.sleep(1)
+    print(json.dumps({'steam': f'no window after {seconds} s'}), flush=True)
+    return False
+
 
 def prepare(root):
     """The disk becomes Steam's library folder, which Steam and the container write to."""
@@ -111,6 +140,7 @@ def copies(way):
 
 def start(root, pieces, way_to_display):
     prepare(root)
+    steam_is_up()
     before = sum(pieces()[0])
     folder = 'steamapps/common/start'
     guest(f'systemd-run --user --quiet --collect --unit=dg-proton -E WAYLAND_DISPLAY -E DISPLAY -E XAUTHORITY '
