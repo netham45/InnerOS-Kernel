@@ -21,7 +21,7 @@
 #define PROGRAMS 12
 #define PIPELINES 8                             /* of each program */
 #define WORDS (1u << 18)                        /* of a module */
-#define STEPS 300u                              /* x = x * constant + constant */
+#define STEPS 300u                              /* x = x * constant ^ constant; with + Mesa 26.2 needs 1.8 GiB for one pipeline */
 #define CALLS(X) X(vkCreateInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkCreateDevice) \
     X(vkGetDeviceQueue) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkAllocateMemory) X(vkMapMemory) X(vkCreateBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) \
     X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdDispatch) \
@@ -86,7 +86,7 @@ static uint32_t module(uint32_t *w, uint32_t seed)
     OP(61, UINT, x, IN);
     for (uint32_t i = 0; i < STEPS; i++, id += 2) {
         OP(132, UINT, id, x, FIRST + i * 2);                        /* IMul, IAdd */
-        OP(128, UINT, id + 1, id, FIRST + i * 2 + 1);
+        OP(198, UINT, id + 1, id, FIRST + i * 2 + 1);
         x = id + 1;
     }
     OP(62, OUT, x);
@@ -210,7 +210,7 @@ static _Noreturn void program(unsigned number, unsigned modules)
     VK(vkQueueWaitIdle(queue));
     for (uint32_t i = 0; i < PIPELINES; i++) {
         uint32_t x = number * 100 + i;
-        for (uint32_t k = 0; k < STEPS; k++) x = x * constant(number << 16 | i, k * 2) + constant(number << 16 | i, k * 2 + 1);
+        for (uint32_t k = 0; k < STEPS; k++) x = x * constant(number << 16 | i, k * 2) ^ constant(number << 16 | i, k * 2 + 1);
         shared->right += numbers[i * 64 + 1] == x;
     }
     shared->finished++;

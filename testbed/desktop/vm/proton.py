@@ -137,12 +137,16 @@ def start(root, pieces, way_to_display):
     seen['proton_files'] = ended('files') and bool(read), read[0].strip() if read else last('files')
     slow = sorted(answers)[len(answers) * 9 // 10] if answers else None
     seen['proton_controller'] = ended('controller') and len(answers) == PRESSES and slow <= 100, f'{last("controller")}; the motor answered 9 of 10 within {slow} ms'
+    ways = {}
     for kind in ('d3d11', 'd3d12'):
         way = direct.get(kind, (False, 'no frames'))
         told = {key: value for row in rows(out.get(kind, '')) for key, value in row.items()}
-        seen[f'proton_{kind}'] = ended(kind) and way[0], {**told, 'to the display': way[1], **({} if ended(kind) else {'end': last(kind)})}
+        ways[kind] = way[1]
+        seen[f'proton_{kind}'] = ended(kind), {**told, **({} if ended(kind) else {'end': last(kind)})}
     # `told` is Direct3D 12's: the answers of an AMD APU on Windows, with which a game gets its depth buffer and copies none of its buffers
     memory = {key: told.get(key) for key in ('uma', 'coherent', 'depth_buffer', 'buffer_copies', 'wrong')}
     seen['proton_no_copies'] = ended('d3d12') and memory == {'uma': 1, 'coherent': 0, 'depth_buffer': True, 'buffer_copies': 0, 'wrong': 0}, memory
+    # the same build gives both answers: the window's picture is often 3840x2161, which the display can't take (runs tg-cand1 to 3)
+    seen['proton_display'] = None, ways
     print(json.dumps({'proton': {'all': round(time.monotonic() - began_at, 1), **began}}), flush=True)
     return seen

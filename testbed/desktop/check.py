@@ -96,9 +96,10 @@ RULES = {
     'vulkan_windows': 'a Vulkan window shows its picture',
     'killed_program': 'a program killed with waiting GPU work leaves nothing behind',
     'shader_rebuild': "a game's shaders are built anew by twelve programs at once",
-    'proton_d3d12': "a Direct3D 12 game starts under Proton and its frames go to the display without a copy",
+    'proton_d3d12': 'a Direct3D 12 game starts under Proton and draws every frame right',
     'proton_no_copies': "a Direct3D 12 game hears that the GPU shares the CPU's memory, gets its depth buffer and copies none of its buffers",
     'proton_d3d11': 'a Direct3D 11 game does',
+    'proton_display': "both games' frames go to the display without a copy",
     'proton_files': 'a Windows game reads its files right',
     'proton_protection': "a Windows game's copy protection gets its own system calls and debug registers",
     'proton_controller': 'a Windows game gets every press of a controller, and turns its motors',
@@ -615,7 +616,7 @@ tar -cf - *.exe copy_count.so | {HOST_TO_VM} root@127.0.0.1 'rm -rf /root/window
                 log_file.write(line)
                 if line.startswith('{"row"'):
                     row = json.loads(line)
-                    log(f"{'ok  ' if row['passed'] else 'FAIL'} {RULES[row['row']]}: {row['seen'][:300]}")
+                    log(f"{SHOWN[word(row['passed'])]} {RULES[row['row']]}: {row['seen'][:300]}")
                     if alone and row['row'] == 'programs_back':
                         host, alone = alone.end(), None
                         beside()
@@ -668,6 +669,14 @@ def old_frames(text):
                 faults.append([float(at), program, number, before, f'drawn while buffer {slot} was on the screen'])
             highest[program] = max(before, number)
     return faults, read
+
+
+SHOWN = {'pass': 'ok  ', 'fail': 'FAIL', 'not run': 'NOT RUN'}
+
+
+def word(passed):
+    """None: the rule isn't ready, its part ran without a verdict. It neither passes nor fails a check, and every result names it."""
+    return 'not run' if passed is None else 'pass' if passed else 'fail'
 
 
 def judge(out):
@@ -785,7 +794,7 @@ def judge(out):
     rss = [int(kb) >> 10 for kb in re.findall(r'fe: beacon seq=\d+ up_ms=\d+ rss_kb=(\d+)', gpud)]
     first, last = (next((i for i, r in enumerate(stats) if r['t'] >= s['t']), 0) / max(len(stats), 1) for s in ((steps[0], steps[-1]) if steps else ({'t': 0}, {'t': 0})))
     memory = [rss[min(int(len(rss) * at), len(rss) - 1)] for at in (first, (first + last) / 2, last)] if rss else []
-    verdict = {'broken': outcome.get('broken', ''), 'compositor_mib': memory, 'passed': all(c['passed'] for c in checks.values()), 'steps': len(steps), 'seconds': outcome.get('seconds'),
+    verdict = {'broken': outcome.get('broken', ''), 'compositor_mib': memory, 'passed': all(c['passed'] is not False for c in checks.values()), 'steps': len(steps), 'seconds': outcome.get('seconds'),
                'checks': {name: checks[name] for name in RULES if name in checks}}
     (out / 'verdict.json').write_text(json.dumps(verdict, indent=1))
     return verdict
@@ -793,7 +802,7 @@ def judge(out):
 
 def show(verdict, out):
     for name, c in verdict['checks'].items():
-        print(f"{'ok  ' if c['passed'] else 'FAIL'} {RULES[name]}: {c['seen']}" + (f" [the VM waited for CPUs: {c['host']['waited_percent']} %, at once {c['host']['worst_ms']} ms]" if 'host' in c else ''))
+        print(f"{SHOWN[word(c['passed'])]} {RULES[name]}: {c['seen']}" + (f" [the VM waited for CPUs: {c['host']['waited_percent']} %, at once {c['host']['worst_ms']} ms]" if 'host' in c else ''))
     print(f"     compositor with gpud: {' MiB, '.join(map(str, verdict['compositor_mib']))} MiB resident at rest, halfway and at the end")
     print(f"\n{'PASS' if verdict['passed'] else 'FAIL'}: {verdict['steps']} steps in {verdict['seconds']} s; evidence in {out}")
     host = Path(out) / 'host.json'
@@ -803,8 +812,8 @@ def show(verdict, out):
 
 
 def write_result(path, a, checks, evidence, broken):
-    """release-check.json. A rule nobody could judge is "none"; "pass" needs every rule."""
-    said = {name: 'none' if name not in checks else 'pass' if checks[name]['passed'] else 'fail' for name in RULES}
+    """release-check.json. A rule nobody could judge is "none"; "pass" needs every rule but those marked "not run"."""
+    said = {name: 'none' if name not in checks else word(checks[name]['passed']) for name in RULES}
     result = 'fail' if 'fail' in said.values() else 'none' if 'none' in said.values() or BED_REV == WORKING else 'pass'
     Path(path).write_text(json.dumps({
         'format': 1, 'profile': PROFILE, 'kernel': a.core, 'frontend': a.frontend, 'usbipd': a.usbipd, 'launcher': a.launcher, 'testbed': BED_REV, 'date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'result': result,

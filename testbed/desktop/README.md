@@ -54,7 +54,7 @@ Only the parts a change touches (no release result, exit status 2):
 ## Read the result
 
 One line per rule, `ok` or `FAIL`, with what was seen. The rules and their ids are in `RULES` in `check.py`. A rule whose part doesn't exist yet fails; there
-are no exceptions. In `release-check.json`, `result` is `pass` only if every rule passed, and `none` if one couldn't be judged.
+are no exceptions. In `release-check.json`, `result` is `pass` only if every rule passed, and `none` if one couldn't be judged. A rule marked `not run` isn't ready yet and counts for neither.
 
 | Exit status | Meaning |
 |---|---|

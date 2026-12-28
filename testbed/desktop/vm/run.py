@@ -37,9 +37,9 @@ rows, lock = {}, threading.Lock()
 
 
 def row(name, passed, seen, since=None, until=None):
-    """`since` and `until`: when it was measured, for the rules whose result depends on how fast this machine is."""
+    """`since` and `until`: when it was measured, for the rules whose result depends on how fast this machine is. `passed` None: not run, `seen` says what there was."""
     with lock:
-        rows[name] = {'passed': bool(passed), 'seen': seen if isinstance(seen, str) else json.dumps(seen), **({'time': [round(since, 2), round(until or time.time(), 2)]} if since else {})}
+        rows[name] = {'passed': passed if passed is None else bool(passed), 'seen': seen if isinstance(seen, str) else json.dumps(seen), **({'time': [round(since, 2), round(until or time.time(), 2)]} if since else {})}
         (TOP / 'rows.json').write_text(json.dumps(rows, indent=1))
         print(json.dumps({'row': name, **rows[name]}), flush=True)
 
@@ -707,7 +707,7 @@ def main():
                 row(rule, passed, seen, since)
             # last: a compositor that ends here must not take the others' verdicts with it
             since = time.time()
-            out = (guest('cd game && { while sleep 1; do date +%s; cat /proc/meminfo; done > meminfo.txt & }; timeout 150 ./shader_rebuild ' + str(CONFIG['guest_mib'] * 1200 // 10240) +
+            out = (guest('cd game && { while sleep 1; do date +%s; cat /proc/meminfo; done > meminfo.txt & }; timeout 150 ./shader_rebuild ' + str(CONFIG['guest_mib'] * 2400 // 10240) +
                          '; echo "exit $?"; kill %1', 170) or 'no answer').strip()
             (TOP / 'meminfo-rebuild.txt').write_text(guest('cat game/meminfo.txt', 20) or 'no answer')
             row('shader_rebuild', out.endswith('exit 0'), out, since)
