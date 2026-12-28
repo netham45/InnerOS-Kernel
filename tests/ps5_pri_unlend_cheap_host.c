@@ -6,8 +6,7 @@
  *    everything) and on.  The same preemption is taken, the thread and run queue end the same, and only the reschedule flag differs: the stock path leaves it set, the cheap path leaves what was
  *    pending before (plus its own for a FIFO thread with an equal queued).  Every call is classified by exactly one counter.
  * 2. A thread enqueued on another CPU while the release runs, under x86-TSO: every interleaving of the release's stores, fence and loads with the enqueuer's lock, bitmap stores, read of our
- *    priority and unlock, and with the draining of both store buffers.  A better thread must never be left queued without the kernel tail seeing it or an interrupt being sent.
- * 3. The priority of a thread through a call that sleeps (wake_lend). */
+ *    priority and unlock, and with the draining of both store buffers.  A better thread must never be left queued without the kernel tail seeing it or an interrupt being sent. */
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -274,13 +273,6 @@ static void ref_unlend(void *tdp, unsigned prio)
     ref_tprio(t, np);
 }
 
-/* sched_lend_prio (0x6d03a0) */
-static void ref_lend(void *tdp, unsigned prio)
-{
-    wr32(tdp, PS5_TD_FLAGS, rd32(tdp, PS5_TD_FLAGS) | (unsigned)ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT));
-    ref_tprio(tdp, prio);
-}
-
 static unsigned long long rng_state = 0x9e3779b97f4a7c15ull;
 static unsigned rnd(void)
 {
@@ -359,7 +351,7 @@ static void run(unsigned mode)
     memset(&g_kt, 0, sizeof(g_kt));
     g_kt.pri_slept = 1;                                         /* the lend this entry made */
     unlend_mode = mode;
-    ceiling_end(U.td, 0, 0);
+    ceiling_end(U.td, 0);
     CHECK(g_kt.pri_slept == 0);
     CHECK(g_kt.pri_yield == (nr_bit(U.td) != 0));               /* what the return to user mode will find */
     CHECK(U.locked == 0);
@@ -477,79 +469,6 @@ static unsigned long long race(unsigned pri, int equal, unsigned mode)
     return paths;
 }
 
-/* A guest thread of base priority `base` in user mode on an idle machine. */
-static void computing(unsigned base)
-{
-    memset(&U, 0, sizeof(U));
-    *(void **)U.td = lock_obj;
-    wr16(U.td, PS5_TD_BASE_PRI, (unsigned short)base);
-    wr16(U.td, PS5_TD_USER_PRI, (unsigned short)base);
-    wr16(U.td, PS5_TD_PRIORITY, (unsigned short)base);
-    wr16(U.td, PS5_TD_PRI_CLASS, CLASS_RR);
-    wr32(U.td, PS5_TD_STATE, (unsigned)ps5_fw(PS5_FW_HELPERS_THREAD_RUNNING_STATE));
-    U.cpu = 1;
-    U.lock = MTX_FREE;
-    U.admit_ok = 1;
-    g_cur = g_ktd = U.td;
-    memset(&g_kt, 0, sizeof(g_kt));
-    unlend_mode = 1;
-}
-static unsigned at(void) { return rd16(U.td, PS5_TD_PRIORITY); }
-static unsigned lent(void) { return rd32(U.td, PS5_TD_FLAGS) & (unsigned)ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT); }
-
-/* 3. A call that sleeps: the thread holds its token at 680, sleeps and wakes at 739, holds its token at 680 again and computes at 740. */
-static void sleeping(void)
-{
-    void (*pri)(int) = lkl_core_host_ops.sleep_pri;
-    const unsigned long long held = PRI_SUM(ce.lent) - PRI_SUM(ce.ended), relent0 = PRI_SUM(ce.relent);
-    unsigned n;
-
-    CHECK(LKL_PRI_WAKE == 739 && wake_mode == UNLEND_UNSET);
-    computing(740);
-    pri(6);
-    CHECK(at() == 680 && lent() && g_kt.pri_slept == 4);
-    for (n = 0; n < 3; n++) {                                   /* it may sleep more than once in a call: one lend for all of it */
-        pri(8);
-        CHECK(at() == 739 && lent() && g_kt.pri_slept == 12 && U.tails == 0 && !nr_bit(U.td));
-        pri(6);
-        CHECK(at() == 680 && lent() && g_kt.pri_slept == 4);
-    }
-    CHECK(rd16(U.td, PS5_TD_BASE_PRI) == 740 && rd16(U.td, PS5_TD_USER_PRI) == 740 && PRI_SUM(ce.relent) == relent0);
-    pri(7);
-    CHECK(at() == 740 && !lent() && g_kt.pri_slept == 0 && wake_mode == 1);
-    CHECK(PRI_SUM(ce.lent) - PRI_SUM(ce.ended) == held);
-
-    computing(740);                                             /* it dies in its sleep: the end of the entry ends the lend, no user code runs with it */
-    pri(6); pri(8);
-    lkl_host_pri_hook(U.td, LKL_PRI_ROLE_LEAVE);
-    CHECK(at() == 740 && !lent() && g_kt.pri_slept == 0);
-
-    for (n = 0; n < 4; n++) {                                   /* real-time guests are better than 739 already; niced and idle ones go to the end of their line */
-        static const unsigned bases[] = { 711, 719, 759, 765 };
-
-        computing(bases[n]);
-        pri(6); pri(8);
-        CHECK(at() == bases[n] && !lent() && g_kt.pri_slept == 0);
-    }
-
-    computing(740);                                             /* a computing thread waits, and threads have woken first for longer than their span: this one wakes as an equal */
-    enqueue_bits(1, 740);
-    wake_line = __builtin_ia32_rdtsc() - LKL_WAKE_FIRST_TSC - LKL_WAKE_EQUAL_TSC / 8;
-    pri(6); pri(8);
-    CHECK(at() == 740 && !lent() && g_kt.pri_slept == 0);
-    computing(740);                                             /* the same with the line of another CPU, and with a worse thread in line */
-    enqueue_bits(0, 740); enqueue_bits(1, 741);
-    wake_line = __builtin_ia32_rdtsc() - LKL_WAKE_FIRST_TSC - LKL_WAKE_EQUAL_TSC / 8;
-    pri(6); pri(8);
-    CHECK(at() == 739);
-
-    computing(740);                                             /* the kill switch */
-    wake_mode = 0;
-    pri(6); pri(8);
-    CHECK(at() == 740 && !lent() && g_kt.pri_slept == 0);
-    wake_mode = 1;
-}
-
 int main(void)
 {
     static struct lkl_kimports ki;
@@ -562,7 +481,6 @@ int main(void)
     memset(&ki, 0, sizeof(ki));
     ki.thread_lock_flags_ = (void *)m_lock;
     ki.mtx_unlock_spin_flags_ = (void *)m_unlock;
-    ps5_pri_lend_override = ref_lend;
     ps5_pri_unlend_override = ref_unlend;
     ps5_pri_resched_override = ref_resched;
     ps5_pri_admit_override = m_admit;
@@ -577,10 +495,9 @@ int main(void)
     CHECK(unlend_mode == UNLEND_UNSET);
     scenario();
     g_cur = U.td; g_ktd = U.td; memset(&g_kt, 0, sizeof(g_kt)); g_kt.pri_slept = 1;
-    ceiling_end(U.td, 0, 0);
+    ceiling_end(U.td, 0);
     CHECK(unlend_mode == 1);
 
-    sleeping();
     equivalence();
     for (i = 0; i < sizeof(pris) / sizeof(pris[0]) && !fails; i++)
         for (equal = 0; equal < 2 && !fails; equal++) {

@@ -470,12 +470,9 @@ struct lkl_host_operations {
 	 * wait in __switch_to, the bind wait in thread_bind): the thread is about to wait for a CPU lease that will be handed to it while it is
 	 * asleep, so a host with a priority scheme can arrange its wake priority now, while the thread runs; and (b) right after every acquisition
 	 * of the CPU token (lkl_cpu_enter, whether the thread slept for it or took it free): a holder of the token must run ahead of every guest
-	 * thread for as long as it holds it; and (c) right after it released the token, before it sleeps until Linux wakes it: it may run ahead of guest
-	 * threads that compute when it wakes, until it asks for a token.  No Linux state is touched; the host ends whatever it did at the end of the entry.
-	 * NULL = nothing.
+	 * thread for as long as it holds it.  No Linux state is touched; the host ends whatever it did at the end of the entry.  NULL = nothing.
 	 */
-	void (*sleep_pri)(int site);	/* site: 1 = the cpu.sem lease wait, 2 = the __switch_to sched_sem wait, 3 = the bind wait (thread_bind), 6 = the token was just acquired,
-					 * 7 = released, 8 = released to sleep */
+	void (*sleep_pri)(int site);	/* site: 1 = the cpu.sem lease wait, 2 = the __switch_to sched_sem wait, 3 = the bind wait (thread_bind), 6 = the token was just acquired */
 	/* Caller-owned, lock-free host trace; disabled in production kernels. */
 	void (*cpu_lease_trace)(unsigned int operation, lkl_thread_t thread,
 				int pid, const char *comm,

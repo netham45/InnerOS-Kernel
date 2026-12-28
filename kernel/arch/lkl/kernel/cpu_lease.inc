@@ -1285,7 +1285,7 @@ static void lkl_cpu_release_locked(struct lkl_cpu *cpu)
 	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 }
 
-static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached, int pri_site)
+static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached, bool keep_lend)
 {
 	lkl_thread_t self = lkl_cpu_owner_tid(cpu);
 
@@ -1296,11 +1296,10 @@ static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached, i
 		smp_store_release(&detached->on_cpu, 0);
 	lkl_cpu_clear_owner(cpu, self, false);
 	/* The token is released (every lkl_cpu_put, put_for_bind, put_blocked, hostop_release): the thread returns to the priority its own mapping gives it.  The host
-	 * op ends the self-lend made at the acquisition or at a lease sleep (sleep_pri sites 1-3, 6), or lowers it for a thread that now sleeps (site 8); a thread that is
-	 * not lent returns at once.
-	 * Not around a host operation (0): that call still holds what it took (a socket, a kernel lock), so it finishes at the raised priority. */
-	if (pri_site && lkl_ops->sleep_pri)
-		lkl_ops->sleep_pri(pri_site);
+	 * op ends the self-lend made at the acquisition or at a lease sleep (sleep_pri sites 1-3, 6); a thread that is not lent returns at once.
+	 * Not around a host operation: that call still holds what it took (a socket, a kernel lock), so it finishes at the raised priority. */
+	if (!keep_lend && lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(7);
 }
 
 static void lkl_cpu_put_internal(bool release_control, unsigned int reason)
@@ -1365,7 +1364,7 @@ static void lkl_cpu_put_internal(bool release_control, unsigned int reason)
 	lkl_cpu_acct_hold_end(cpu);
 	pf_token_release(cpu->id, reason);
 	lkl_thread_token_leave(detached && !lkl_cpu_stopping());
-	lkl_cpu_release(cpu, detached, reason == 3 /* hostop_release */ ? 0 : 7);
+	lkl_cpu_release(cpu, detached, reason == 3 /* hostop_release */);
 	/* A detached task is on no runqueue: nothing can hand this thread a
 	 * token before it asks for one. */
 	if (detached)
@@ -1403,7 +1402,7 @@ void lkl_cpu_put_blocked(void)
 	lkl_irq_enable_for_release(cpu->id);
 	lkl_thread_set_current(NULL);
 
-	lkl_cpu_release(cpu, NULL, 8);
+	lkl_cpu_release(cpu, NULL, false);
 	/* A direct sleeper's wake only posts its semaphore: it is parked, not
 	 * queued, and takes a token itself. */
 	lkl_thread_set_outside(true);
