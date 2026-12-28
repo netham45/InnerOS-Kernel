@@ -501,7 +501,7 @@ static void files(void)
 	printf("RESULT files: s=%.0f refaulted=%ld reclaimed=%ld file_mib_read=%ld of %ld | swapped_out=%ld swapped_in=%ld swap_disk_reads=%ld swap_disk_mib_written=%ld | busy_ms_per_step=%.1f longest=%.0f late=%.0f | cache=%ld anon=%ld zram=%ld free=%ld\n",
 	       now() - start, refaults, stolen, reads, (FILES_STEPS * MOVES + FILES_STEPS / NEW_EVERY) * PIECE / MIB, swapped, back, disk, written, waited * 1000 / FILES_STEPS, longest * 1000, late * 1000,
 	       cache / FILES_STEPS, anon / FILES_STEPS, number("/sys/block/zram0/mm_stat", "", 2) >> 20, meminfo("MemFree:"));
-	CHECK(refaults < 310000, "%ld pages of files were read again", refaults);	/* 242,000 to 261,000; by age alone 358,000 to 386,000 */
+	CHECK(refaults < 310000, "%ld pages of files were read again", refaults);	/* 260,000 to 273,000; by age alone 358,000 to 380,000 */
 	CHECK(sh->bad == 0, "%ld pages wrong", sh->bad);
 	for (long i = 0; i < FILES_IDLE * 256; i++)
 		sh->bad += idle[i * 512] != (uint64_t)i;

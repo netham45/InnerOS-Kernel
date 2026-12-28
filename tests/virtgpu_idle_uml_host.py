@@ -47,7 +47,8 @@ def main():
     for name in DRIVER:
         put(src / 'mm/virtgpu_idle_test' / name, (a.kernel / 'drivers/gpu/drm/virtio' / name).read_text())
     put(src / 'mm/virtgpu_idle_test/test.c', (ROOT / 'tests/virtgpu_idle_uml/test.c').read_text())
-    swap_reclaim_uml_host.put_kernel(src, a.kernel, swap_reclaim_uml_host.FILES + ZRAM)
+    for name in swap_reclaim_uml_host.FILES + ZRAM:
+        put(src / name, (a.kernel / name).read_text())
     for name in ('cpu_acct.h', 'ext_user_mm.h'):
         put(src / 'arch/um/include/asm' / name, (ROOT / 'tests/swap_reclaim_uml/asm' / name).read_text())
     put(src / 'arch/um/include/asm/virtgpu_export.h', (a.kernel / 'arch/lkl/include/asm/virtgpu_export.h').read_text())

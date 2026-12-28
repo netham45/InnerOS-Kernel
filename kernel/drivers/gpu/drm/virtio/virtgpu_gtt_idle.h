@@ -93,21 +93,19 @@ static inline unsigned long vgtt_lately(unsigned long sum, unsigned long new)
  * disk each time, beside program memory nobody used for a minute.  In Borderlands 4 0.5 GB of page cache was replaced every 7 s and four pages in five were read again,
  * 1.6 GB of program memory every 65 s.  So reclaim learns which kind it takes too much of.
  *
- * Lately @file pages came back to the @nfile of page cache and @anon to the @nanon program pages: the kind that loses more for each page it has gives less, until both lose
- * the same.  Then no page is worth more in the other kind.  All that come back count, not only those that more memory would have kept: else a game that needs longer for
- * its round loses its memory to files nobody reads again.
- * Returns the new @share, how much page cache gives compared to VGTT_SHARE_EVEN; it changes by an 8th at most, four times a second.  Next to nothing came back: it goes
- * to even.
+ * Came back soon (workingset_refault: more memory would have kept it) @file of the @nfile pages of page cache and @anon of the @nanon program pages: the kind that loses
+ * more for each page it has gives less, until both lose the same.  Then no page is worth more in the other kind.
+ * Returns the new @share, how much page cache gives compared to VGTT_SHARE_EVEN; it changes by a 16th at most, four times a second.  Next to nothing came back: it stays.
  */
 #define VGTT_SHARE_EVEN	4096u
 
 static inline unsigned int vgtt_file_share(unsigned int share, u64 file, u64 nfile, u64 anon, u64 nanon)
 {
-	const u64 f = (file + nfile * share / VGTT_SHARE_EVEN / 1024) * nanon, a = (anon + nanon / 1024) * nfile;
+	const u64 f = (file + nfile / 1024) * nanon, a = (anon + nanon / 1024) * nfile;
 
 	if (!(f + a))
 		return share;
-	share = share * (7 * (f + a) + 2 * a) / (8 * (f + a));
+	share = share * (15 * (f + a) + 2 * a) / (16 * (f + a));
 	return share < VGTT_SHARE_EVEN / 16 ? VGTT_SHARE_EVEN / 16 : share > VGTT_SHARE_EVEN * 16 ? VGTT_SHARE_EVEN * 16 : share;
 }
 

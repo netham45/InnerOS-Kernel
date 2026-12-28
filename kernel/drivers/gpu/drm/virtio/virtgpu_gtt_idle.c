@@ -47,7 +47,7 @@ static struct {
 	unsigned int next;			/* the batch whose turn it is */
 	seqlock_t lock;				/* count */
 	struct vgtt_idle_count count;
-	unsigned long back[2], lately[2];	/* program pages [0] and page cache [1] that came back: since boot, lately */
+	unsigned long back[2], lately[2];	/* program pages [0] and page cache [1] that came back soon: since boot, lately */
 	unsigned int file_share;		/* vgtt_file_share */
 	struct delayed_work work;
 } idle = { .lock = __SEQLOCK_UNLOCKED(idle.lock), .file_share = VGTT_SHARE_EVEN };
@@ -187,12 +187,13 @@ static long idle_lru_file(void)
 
 static void idle_count_back(void)
 {
-	const unsigned long back[2] = { idle_events(PSWPIN), global_node_page_state(WORKINGSET_REFAULT_FILE) };
 	int file;
 
 	for (file = 0; file < 2; file++) {
-		idle.lately[file] = vgtt_lately(idle.lately[file], back[file] - idle.back[file]);
-		idle.back[file] = back[file];
+		const unsigned long back = global_node_page_state(WORKINGSET_ACTIVATE_BASE + file);
+
+		idle.lately[file] = vgtt_lately(idle.lately[file], back - idle.back[file]);
+		idle.back[file] = back;
 	}
 	idle.file_share = vgtt_file_share(idle.file_share, idle.lately[1], idle_lru_file(), idle.lately[0], idle_lru_anon());
 	WRITE_ONCE(lkl_file_share, idle.file_share * LKL_COLD_EVEN / VGTT_SHARE_EVEN);

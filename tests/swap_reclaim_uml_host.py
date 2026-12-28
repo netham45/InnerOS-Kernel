@@ -15,7 +15,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ['mm/' + n for n in ('filemap.c', 'memory.c', 'page_alloc.c', 'page_io.c', 'swap.h', 'swap_state.c', 'swapfile.c', 'swap_slots.c', 'vmscan.c')] + \
         ['include/linux/' + n for n in ('mm.h', 'mmu_notifier.h', 'sched.h', 'swap_disk.h')] + ['drivers/block/virtio_blk.c', 'block/blk-settings.c', 'block/blk-wbt.c']
-EARLY = ['mm/read_early.c', 'include/linux/read_early.h', 'fs/open.c']    # mm/filemap.c and mm/memory.c use it
 CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BINFMT_ELF=y', 'CONFIG_PROC_FS=y',
           'CONFIG_BLK_DEV_INITRD=y', 'CONFIG_FUTEX=y', 'CONFIG_POSIX_TIMERS=y', 'CONFIG_HIGH_RES_TIMERS=y', 'CONFIG_MULTIUSER=y', 'CONFIG_DEVTMPFS=y', 'CONFIG_SHMEM=y',
           'CONFIG_TMPFS=y', 'CONFIG_BLOCK=y', 'CONFIG_BLK_DEV=y', 'CONFIG_BLK_WBT=y', 'CONFIG_BLK_WBT_MQ=y', 'CONFIG_SWAP=y', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y',
@@ -36,16 +35,6 @@ def put(path, text):
     return True
 
 
-def put_kernel(src, kernel, files):
-    """This repo's version of @files, and of read_early.c, which upstream's mm/Makefile does not have.  An older @kernel may not have all."""
-    for name in files + EARLY:
-        if (kernel / name).exists():
-            put(src / name, (kernel / name).read_text())
-    makefile = src / 'mm/Makefile'
-    if (kernel / EARLY[0]).exists() and 'read_early.o' not in makefile.read_text():
-        makefile.write_text(makefile.read_text() + '\nobj-y += read_early.o\n')
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--source', type=Path, required=True)
@@ -58,7 +47,9 @@ def main():
     out, test = work / 'kernel', ROOT / 'tests/swap_reclaim_uml'
     out.mkdir(parents=True, exist_ok=True)
 
-    put_kernel(src, a.kernel, FILES)
+    for name in FILES:
+        if (a.kernel / name).exists():
+            put(src / name, (a.kernel / name).read_text())
     for shim in (test / 'asm').iterdir():
         put(src / 'arch/um/include/asm' / shim.name, shim.read_text())
     put(src / 'mm/swap_reclaim_test/disk.c', (test / 'disk.c').read_text())
