@@ -122,6 +122,7 @@ struct virtio_gpu_gtt {
 	bool moves;		/* a Vulkan program's device memory: its whole blocks can be moved (vgtt_move) */
 	struct virtio_gpu_object *bo;	/* ... and whose storage it is, while it is on vgtt.movable */
 	struct list_head movable;
+	unsigned int turn;	/* the block vgtt_move_any looks at first */
 	bool refused;		/* the device answered that it did not map the pages (a create with a ticket): they need no proof */
 	struct vgtt_owner *owner;
 	struct obj_cgroup *objcg;	/* the memory cgroup charged its bytes until they are free (NULL: none) */
@@ -647,10 +648,7 @@ struct vgtt_move {
 	unsigned long at, from, to;
 };
 
-/*
- * The blocks that can be moved and lie in [@pfn, @pfn + @npages), or with @npages 0 in no area or place: up to @max.  Not among them: those of buffers the device was not seen to
- * have yet, and of buffers that are being freed.
- */
+/* The blocks that can be moved and lie in [@pfn, @pfn + @npages): up to @max.  Not among them: those of buffers the device was not seen to have yet, and of buffers that are being freed. */
 static unsigned int vgtt_moves_find(unsigned long pfn, unsigned long npages, struct vgtt_move *moves, unsigned int max)
 {
 	struct virtio_gpu_gtt *g;
@@ -662,7 +660,7 @@ static unsigned int vgtt_moves_find(unsigned long pfn, unsigned long npages, str
 		for (i = 0; i < g->nblks && g->blks[i].kind == VGTT_WHOLE && n < max; i++) {
 			const unsigned long at = g->blks[i].pfn;
 
-			if (npages ? at - pfn >= npages : virtio_gpu_contig_has(at))
+			if (at - pfn >= npages)
 				continue;
 			if (!kref_get_unless_zero(&g->bo->base.base.refcount))
 				break;
@@ -673,6 +671,35 @@ static unsigned int vgtt_moves_find(unsigned long pfn, unsigned long npages, str
 	}
 	spin_unlock(&vgtt.lock);
 	return n;
+}
+
+/* One block that can be moved and lies in no area or place.  The buffers take turns, and the blocks of each: the last one may be in use by the program, or by the device for good. */
+static bool vgtt_move_any(struct vgtt_move *move)
+{
+	struct virtio_gpu_gtt *g;
+
+	spin_lock(&vgtt.lock);
+	list_for_each_entry(g, &vgtt.movable, movable) {
+		unsigned long whole = 0, i;
+
+		while (whole < g->nblks && g->blks[whole].kind == VGTT_WHOLE)
+			whole++;
+		for (i = 0; i < whole; i++) {
+			const unsigned long at = (g->turn + i) % whole;
+
+			if (virtio_gpu_contig_has(g->blks[at].pfn))
+				continue;
+			if (!kref_get_unless_zero(&g->bo->base.base.refcount))
+				break;
+			*move = (struct vgtt_move){ .bo = g->bo, .at = at, .from = g->blks[at].pfn };
+			g->turn = at + 1;
+			list_move_tail(&g->movable, &vgtt.movable);
+			spin_unlock(&vgtt.lock);
+			return true;
+		}
+	}
+	spin_unlock(&vgtt.lock);
+	return false;
 }
 
 static void vgtt_moves_put(struct vgtt_move *moves, unsigned int n)
@@ -801,14 +828,17 @@ static void vgtt_move_one(struct work_struct *work)
 
 /*
  * @lent, a block of a place for screen images, is for something that cannot be moved out of there again: a block small buffers share, a virgl resource.  A game's block that can
- * takes it, and this one gets that one's; when that did not work, the GPU was busy, or the program copied from the block: again, while @clock allows it.  NULL: there is none.
+ * takes it, and this one gets that one's; when that did not work, the GPU was busy, or the program copied from the block: again with another one, while @clock allows it.  A try may keep
+ * the GPU from new work until it gives up: the GPU then has as long for itself.  NULL: there is none.
  */
 static struct page *vgtt_block_exchange(struct page *lent, const struct vgtt_clock *clock)
 {
 	struct vgtt_move_work w = { .ret = -ENOENT };
 	struct page *page = NULL;
 
-	while (vgtt_moves_find(0, 0, &w.move, 1)) {
+	while (vgtt_move_any(&w.move)) {
+		const unsigned long began = jiffies;
+
 		w.move.to = page_to_pfn(lent);
 		INIT_WORK_ONSTACK(&w.work, vgtt_move_one);
 		queue_work(system_unbound_wq, &w.work);
@@ -817,7 +847,7 @@ static struct page *vgtt_block_exchange(struct page *lent, const struct vgtt_clo
 		vgtt_moves_put(&w.move, 1);
 		if (!w.ret || vgtt_failure_keeps_pages(w.ret) || !vgtt_clock_patient(clock) || fatal_signal_pending(current))
 			break;
-		schedule_timeout_killable(1);
+		schedule_timeout_killable(max(jiffies - began, 1UL));
 	}
 	if (!w.ret)
 		page = pfn_to_page(w.move.from);
