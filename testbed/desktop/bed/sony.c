@@ -5,6 +5,8 @@
  *                 registered once with at least two buffers, a flip names a registered buffer, a buffer on screen can't be unregistered.
  *                 What it shows is read from the buffer that is on screen: a connection to $BED_SCREEN gets that picture, every fourth pixel
  *                 both ways, as "WIDTH HEIGHT FLIPS\n" and RGB bytes.
+ *                 The numbers the test programs draw on their frames (vm/stamp.h) are read from every picture when it comes on the screen and again
+ *                 when the next one replaces it, and written to $BED_STAMPS (stamps_read).
  *   direct memory one shared-memory object; a physical address is an offset into it.
  *   input         no keyboard, mouse or controller: the check posts input into the core's own devices.
  * Not modelled: tiling (lavapipe's images are linear), HDR, the system's own events, memory types, page-table and flexible-memory limits. */
@@ -201,7 +203,111 @@ static struct {
     unsigned events;                            /* completed flips not taken yet */
     uint64_t flips;
     unsigned shots;                             /* pictures being read: their buffer stays registered and mapped */
+    uint32_t widths[SETS], heights[SETS];       /* of the pictures in a set */
 } vo = {.lock = PTHREAD_MUTEX_INITIALIZER, .flipped = PTHREAD_COND_INITIALIZER, .pending = -1, .shown = -1, .period_ns = 16683350};
+
+/* ---- the numbers on the pictures ---- */
+struct stamp { unsigned program, number, x, y, width; bool good; };
+#define STAMPS 12
+static struct {
+    FILE *out;
+    struct stamp at[STAMPS];                    /* where they were in the last picture: looked at first, the whole picture is searched every eighth time */
+    int n;
+    char said[STAMPS * 48];                     /* about the picture on the screen */
+    int slot;
+} stamps = {.slot = -1};
+
+/* Bit 2 red, bit 1 green, bit 0 blue, each full or none; 8: another colour. */
+static unsigned pure(uint32_t pixel, bool bgra)
+{
+    unsigned bits = 0;
+    for (int shift = 0; shift < 24; shift += 8) {
+        const unsigned level = pixel >> shift & 255;
+        if (level > 200) bits |= 1u << shift / 8;
+        else if (level > 55) return 8;
+    }
+    return bgra ? bits : (bits & 2) | (bits & 1) << 2 | bits >> 2;
+}
+
+/* The strip whose first cell has pixel @x of this row. */
+static bool stamp_read(const uint32_t *row, unsigned width, bool bgra, unsigned x, struct stamp *s)
+{
+    enum { CELLS = 46, BITS = 40 };             /* vm/stamp.h */
+    unsigned first = x, yellow, end;
+    if (pure(row[x], bgra) != 5) return false;
+    while (first && pure(row[first - 1], bgra) == 5) first--;
+    while (x < width && pure(row[x], bgra) == 5) x++;
+    const unsigned rough = x - first;
+    if (rough < 4 || first + 3 * rough >= width || pure(row[first + rough * 3 / 2], bgra) != 3) return false;
+    for (yellow = first + rough * 5 / 2; yellow < width && pure(row[yellow], bgra) == 6; yellow++) {}
+    if (yellow == first + rough * 5 / 2) return false;
+    /* its other end: three measured cells say where to within one */
+    const unsigned guess = first + (yellow - first) * CELLS / 3;
+    for (end = guess > 2 * rough ? guess - 2 * rough : 0; end < width && end < guess + 2 * rough; end++)
+        if (pure(row[end], bgra) == 5 && (end + 1 == width || pure(row[end + 1], bgra) != 5)) break;
+    *s = (struct stamp){.x = first, .width = end + 1 - first};
+    if (end >= width || end >= guess + 2 * rough) return true;
+    uint64_t bits = 0;
+    for (unsigned cell = 3; cell < 3 + BITS; cell++) {
+        const unsigned colour = pure(row[first + (2 * cell + 1) * s->width / (2 * CELLS)], bgra);
+        if (colour != 0 && colour != 7) return true;
+        bits = bits << 1 | (colour == 7);
+    }
+    s->program = bits >> 32;
+    s->number = bits >> 8 & 0xffffff;
+    s->good = (bits & 255) == ((s->program * 31 + s->number + (s->number >> 8) * 7 + (s->number >> 16) * 13 + 90) & 255);
+    return true;
+}
+
+/* What the shown picture's strips say: " PROGRAM:NUMBER@X,Y,WIDTH" each, "?" for a strip nobody can read. vo.lock is held. */
+static void stamps_read(char *text, size_t bytes)
+{
+    struct stamp found[STAMPS], s;
+    int n = 0, set = vo.set_of[vo.shown];
+    const uint32_t *pixels = vo.slot[vo.shown];
+    const unsigned width = vo.widths[set], height = vo.heights[set];
+    const bool bgra = vo.format[set] == ps5_vo_pixel_format(PS5_VO_BGRA8);
+    for (int i = 0; i < stamps.n; i++) {
+        const struct stamp *was = &stamps.at[i];
+        if (was->y >= height || was->x + 2 >= width || !stamp_read(pixels + (size_t)was->y * width, width, bgra, was->x + 2, &s)) continue;
+        s.y = was->y;
+        found[n++] = s;
+    }
+    if (n < stamps.n || !n || vo.flips % 8 == 0) {
+        n = 0;
+        for (unsigned y = 8; y < height && n < STAMPS; y += 16) {
+            const uint32_t *row = pixels + (size_t)y * width;
+            for (unsigned x = 8; x < width && n < STAMPS; x += 8) {
+                if (pure(row[x], bgra) != 5 || !stamp_read(row, width, bgra, x, &s)) continue;
+                s.y = y;
+                x = s.x + s.width;
+                found[n++] = s;
+            }
+        }
+    }
+    memcpy(stamps.at, found, sizeof(*found) * (size_t)n);
+    stamps.n = n;
+    size_t at = 0;
+    *text = 0;
+    for (int i = 0; i < n && at < bytes; i++)
+        at += (size_t)(found[i].good ? snprintf(text + at, bytes - at, " %u:%u@%u,%u,%u", found[i].program, found[i].number, found[i].x, found[i].y, found[i].width) :
+                                       snprintf(text + at, bytes - at, " ?@%u,%u,%u", found[i].x, found[i].y, found[i].width));
+}
+
+/* One line for a picture that isn't the one before again: "shown", and "changed" when it reads differently at the end of its time on the screen than at its start.
+ * Both have the time, the flip, the slot and the numbers. */
+static void stamps_note(const char *what)
+{
+    struct timespec now;
+    char text[sizeof(stamps.said)];
+    if (!stamps.out || vo.shown < 0 || !vo.slot[vo.shown]) return;
+    stamps_read(text, sizeof(text));
+    if (stamps.slot == vo.shown && !strcmp(text, stamps.said)) return;
+    clock_gettime(CLOCK_REALTIME, &now);
+    fprintf(stamps.out, "%s %lld.%03ld %llu %d%s\n", what, (long long)now.tv_sec, now.tv_nsec / 1000000, (unsigned long long)vo.flips, vo.shown, text);
+    strcpy(stamps.said, text);
+    stamps.slot = vo.shown;
+}
 
 static void *vblank_main(void *unused)
 {
@@ -217,11 +323,13 @@ static void *vblank_main(void *unused)
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
         pthread_mutex_lock(&vo.lock);
         if (vo.pending >= 0) {
+            stamps_note("changed");
             vo.shown = vo.pending;
             vo.shown_arg = vo.pending_arg;
             vo.pending = -1;
             vo.flips++;
             vo.events++;
+            stamps_note("shown");
         }
         vo.vblanks++;
         pthread_cond_broadcast(&vo.flipped);
@@ -281,7 +389,7 @@ static void *screen_main(void *path)
 int sceVideoOutOpen(int user, int type, int index, const void *option)
 {
     (void)user; (void)type; (void)index; (void)option;
-    const char *size = getenv("BED_DISPLAY"), *screen = getenv("BED_SCREEN");
+    const char *size = getenv("BED_DISPLAY"), *screen = getenv("BED_SCREEN"), *numbers = getenv("BED_STAMPS");
     pthread_mutex_lock(&vo.lock);
     int rc = vo.open ? VO_ERROR : 1;
     if (!vo.open) {
@@ -291,6 +399,7 @@ int sceVideoOutOpen(int user, int type, int index, const void *option)
     if (!vo.started) {
         pthread_t thread;
         vo.started = true;
+        if (numbers && (stamps.out = fopen(numbers, "we"))) setvbuf(stamps.out, NULL, _IOLBF, 0);
         if (pthread_create(&thread, NULL, vblank_main, NULL) || (screen && pthread_create(&thread, NULL, screen_main, (void *)(uintptr_t)screen))) abort();
     }
     pthread_mutex_unlock(&vo.lock);
@@ -365,9 +474,10 @@ int sceVideoOutGetFlipStatus(int handle, void *status)
 void sceVideoOutSetBufferAttribute2(struct ps5_video_attr *attr, uint64_t format, uint32_t tiling, uint32_t width, uint32_t height, uint64_t option,
                                     uint32_t dcc, uint64_t clear)
 {
-    (void)tiling; (void)width; (void)height; (void)option; (void)dcc; (void)clear;
+    (void)tiling; (void)option; (void)dcc; (void)clear;
     memset(attr, 0, sizeof(*attr));
     memcpy(attr->reserved, &format, sizeof(format));
+    memcpy(attr->reserved + sizeof(format), (uint32_t[]){width, height}, 2 * sizeof(width));
 }
 
 int sceVideoOutRegisterBuffers2(int handle, int set, int first, struct ps5_video_buffer *buffers, int n, struct ps5_video_attr *attr, int category,
@@ -385,6 +495,8 @@ int sceVideoOutRegisterBuffers2(int handle, int set, int first, struct ps5_video
             vo.set_of[first + i] = set;
         }
         memcpy(&vo.format[set], attr->reserved, sizeof(uint64_t));
+        memcpy(&vo.widths[set], attr->reserved + sizeof(uint64_t), sizeof(uint32_t));
+        memcpy(&vo.heights[set], attr->reserved + sizeof(uint64_t) + sizeof(uint32_t), sizeof(uint32_t));
         vo.set[set] = true;
         rc = 0;
     }

@@ -9,11 +9,15 @@
  *                                of it had been thrown out of memory in the meantime ("read_again"). One line of JSON per level. After the last one
  *                                it goes on showing frames until SIGTERM, then says how even they were ("end") and quits without freeing anything.
  *                                SIGUSR1: it goes fullscreen, as a game's own setting does. SIGUSR2: back into its window, in front of the others.
+ *   game_load show TITLE         only the window and its frames, until SIGTERM
+ *   game_load frames wayland|x11 PAUSE_MS TITLE
+ *                                an OpenGL program with a window of 800x120 (SDL 3): a frame at every refresh, or PAUSE_MS after the last one
  *   game_load big MIB GROW_MIB HOLD_S
  *                                takes MIB of GPU memory (0: all that Venus reports) from every heap that has a type, while 4 other programs grow by
  *                                GROW_MIB in all, and keeps it for HOLD_S seconds
  * Exit status 0: everything arrived, every byte checked is right, and nothing was refused that the program was told it can have, killed or left behind.
  * The picture is one of three colours, the next every half second, with a white square that moves (vm/game.py looks at it on the screen).
+ * Each frame of every window has its number at the top (stamp_colour), which bed/sony.c reads from what the display shows.
  * What the console's game did (pf276): 1.8 GiB read for the first level, up to 2 GiB of its own memory, 4,400 buffers of 4.9 to 6.7 GiB together. */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -277,6 +281,18 @@ static void commands_run(struct commands *c)
     VK(vkResetFences(device, 1, &c->fence));
 }
 
+/* ---- the number on a frame ---- */
+/* A strip of square cells, two of them high: magenta, cyan, yellow, then 40 bits (white is 1), yellow, cyan, magenta. The bits, highest first: which program (8),
+ * the number (24), a sum of both (8). The colour of a cell: bit 2 red, bit 1 green, bit 0 blue. */
+enum { CELL = 16, CELLS = 46, STRIP_X = 32 };
+static unsigned stamp_colour(unsigned number, unsigned cell)
+{
+    static const unsigned char head[3] = { 5, 3, 6 };
+    const unsigned program = getpid() & 255, sum = (program * 31 + (number & 0xffffff) + (number >> 8 & 0xffff) * 7 + (number >> 16 & 255) * 13 + 90) & 255;
+    const uint64_t bits = (uint64_t)program << 32 | (uint64_t)(number & 0xffffff) << 8 | sum;
+    return cell < 3 ? head[cell] : cell >= CELLS - 3 ? head[CELLS - 1 - cell] : bits >> (CELLS - 4 - cell) & 1 ? 7 : 0;
+}
+
 /* ---- the window ---- */
 static struct {
     xcb_connection_t *x;
@@ -285,7 +301,7 @@ static struct {
     VkSwapchainKHR chain;
     VkImage images[8];
     uint32_t used;                            /* bit i: images[i] was shown before */
-    struct buffer square;
+    struct buffer square;                     /* the white square, then a cell of each of the 8 colours */
     PFN_vkCreateSwapchainKHR create;
     PFN_vkDestroySwapchainKHR destroy;
     PFN_vkGetSwapchainImagesKHR get;
@@ -300,9 +316,8 @@ static atomic_int told_to_show;                /* a signal: SIGUSR1, SIGUSR2 or 
 static atomic_bool new_size;                   /* there are swapchain images of another size */
 static struct { atomic_bool stop; double worst; unsigned frames, late; struct { double at, ms, part_ms; const char *part; } lates[200]; } show;     /* late: more than 100 ms after the frame before; at: when that one was shown (CLOCK_REALTIME); part: what took longest */
 
-static void window_open(void)
+static void window_open(const char *title)
 {
-    static const char title[] = "cube: a game's load";                              /* vulkan_windows.py finds windows by "cube" */
     void *lib = dlopen("libxcb.so.1", RTLD_NOW);
     if (!lib) die("libxcb.so.1", 0);
 #define XCB(name) if (!(*(void **)&xcb.name = dlsym(lib, "xcb_" #name))) die("xcb_" #name, 0);
@@ -314,7 +329,7 @@ static void window_open(void)
     win.id = xcb.generate_id(win.x);
     win.root = screen->root;
     xcb.create_window(win.x, 0, win.id, screen->root, 160, 120, 800, 600, 0, 1, screen->visual, 0, NULL);
-    xcb.change_property(win.x, 0, win.id, 39 /* WM_NAME */, 31 /* STRING */, 8, sizeof title - 1, title);
+    xcb.change_property(win.x, 0, win.id, 39 /* WM_NAME */, 31 /* STRING */, 8, strlen(title), title);
     const uint32_t hints[18] = { 1 | 2 | 512, 160, 120, 800, 600, [17] = 10 };       /* WM_NORMAL_HINTS: the user's place and size, for the window without its frame */
     xcb.change_property(win.x, 0, win.id, 40, 41, 32, 18, hints);
     xcb.map_window(win.x, win.id);
@@ -325,7 +340,7 @@ static void window_open(void)
     GET(surface_make, vkCreateXcbSurfaceKHR)
     const VkXcbSurfaceCreateInfoKHR s = { .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR, .connection = win.x, .window = win.id };
     VK(win.surface_make(instance, &s, NULL, &win.surface));
-    VK(buffer_make(&win.square, 64 * 64 * 4, -1, true));
+    VK(buffer_make(&win.square, 64 * 64 * 4 + 8 * 2 * CELL * CELL * 4, -1, true));
     memset(win.square.map, 0xff, 64 * 64 * 4);
 }
 
@@ -370,6 +385,11 @@ static void swapchain_make(void)
     if (win.width != caps.currentExtent.width || win.height != caps.currentExtent.height) new_size = true;
     win.width = caps.currentExtent.width;
     win.height = caps.currentExtent.height;
+    const bool bgra = formats[pick].format == VK_FORMAT_B8G8R8A8_UNORM;
+    uint32_t *cell = (uint32_t *)win.square.map + 64 * 64;
+    for (unsigned colour = 0; colour < 8; colour++)
+        for (unsigned i = 0; i < 2 * CELL * CELL; i++)
+            *cell++ = 0xff000000u | (colour >> 1 & 1) * 0xff00u | (colour >> 2) * (bgra ? 0xff0000u : 0xffu) | (colour & 1) * (bgra ? 0xffu : 0xff0000u);
     win.count = 8;
     win.used = 0;
     VK(win.get(device, win.chain, &win.count, win.images));
@@ -440,6 +460,12 @@ static void *render(void *unused)
         const VkBufferImageCopy square = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             .imageOffset = { (int32_t)((uint64_t)(t * 200) % (win.width - 64)), (int32_t)win.height / 2 - 32, 0 }, .imageExtent = { 64, 64, 1 } };
         vkCmdCopyBufferToImage(c, win.square.handle, win.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &square);
+        VkBufferImageCopy cells[CELLS];
+        for (unsigned i = 0; i < CELLS; i++)
+            cells[i] = (VkBufferImageCopy){ .bufferOffset = 64 * 64 * 4 + stamp_colour(n, i) * 2 * CELL * CELL * 4,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageOffset = { STRIP_X + i * CELL, 0, 0 }, .imageExtent = { CELL, 2 * CELL, 1 } };
+        if (win.width >= STRIP_X + CELLS * CELL && win.height >= 2 * CELL)
+            vkCmdCopyBufferToImage(c, win.square.handle, win.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, CELLS, cells);
         image_barrier(c, win.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         VK(vkEndCommandBuffer(c));
         const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -679,7 +705,7 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
     if (!game.nfiles) die("no files", errno);
     game.files = game.nfiles * FILE_MIB * MIB;
     open_device(true);
-    window_open();
+    window_open("cube: a game's load");                 /* vulkan_windows.py finds windows by "cube" */
     pthread_t threads[THREADS], pulse, picture;
     pthread_create(&pulse, NULL, beat, NULL);
     pthread_create(&picture, NULL, render, NULL);
@@ -752,6 +778,82 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
     printf("]}\n");
     fflush(stdout);
     _exit(good ? 0 : 1);                                /* as a game that is closed: nothing is freed first */
+}
+
+/* ---- show, frames: windows with numbered frames and nothing else ---- */
+static int shown(void)
+{
+    printf("{\"program\": %u, \"frames\": %u}\n", getpid() & 255, show.frames);
+    return 0;
+}
+
+static int show_only(const char *title)
+{
+    pthread_t picture;
+    signal(SIGTERM, quit);
+    signal(SIGUSR1, show_later);
+    signal(SIGUSR2, show_later);
+    open_device(true);
+    window_open(title);
+    pthread_create(&picture, NULL, render, NULL);
+    while (!told_to_quit) usleep(20000);
+    show.stop = true;
+    pthread_join(picture, NULL);
+    return shown();
+}
+
+static int frames(const char *driver, unsigned pause_ms, const char *title)
+{
+    static struct {
+        bool (*Init)(uint32_t);
+        bool (*SetHint)(const char *, const char *);
+        void *(*CreateWindow)(const char *, int, int, uint64_t);
+        void *(*GL_CreateContext)(void *);
+        bool (*GL_SetSwapInterval)(int);
+        bool (*GL_SwapWindow)(void *);
+        void *(*GL_GetProcAddress)(const char *);
+        bool (*GetWindowSizeInPixels)(void *, int *, int *);
+        bool (*SetWindowFullscreen)(void *, bool);
+        bool (*PollEvent)(void *);
+    } sdl;
+    void *lib = dlopen("libSDL3.so.0", RTLD_NOW);
+    if (!lib) die("libSDL3.so.0", 0);
+#define SDL(name) if (!(*(void **)&sdl.name = dlsym(lib, "SDL_" #name))) die("SDL_" #name, 0);
+    SDL(Init) SDL(SetHint) SDL(CreateWindow) SDL(GL_CreateContext) SDL(GL_SetSwapInterval) SDL(GL_SwapWindow) SDL(GL_GetProcAddress)
+    SDL(GetWindowSizeInPixels) SDL(SetWindowFullscreen) SDL(PollEvent)
+    signal(SIGTERM, quit);
+    signal(SIGUSR1, show_later);
+    signal(SIGUSR2, show_later);
+    sdl.SetHint("SDL_VIDEO_DRIVER", driver);
+    if (!sdl.Init(0x20 /* video */)) die("SDL_Init", 0);
+    void *window = sdl.CreateWindow(title, 800, 120, 2 /* OpenGL */);
+    if (!window || !sdl.GL_CreateContext(window)) die("a window with OpenGL", 0);
+    sdl.GL_SetSwapInterval(1);
+    void (*clear_colour)(float, float, float, float), (*clear)(unsigned), (*scissor)(int, int, int, int), (*enable)(unsigned);
+    *(void **)&clear_colour = sdl.GL_GetProcAddress("glClearColor");
+    *(void **)&clear = sdl.GL_GetProcAddress("glClear");
+    *(void **)&scissor = sdl.GL_GetProcAddress("glScissor");
+    *(void **)&enable = sdl.GL_GetProcAddress("glEnable");
+    enable(0x0c11 /* GL_SCISSOR_TEST */);
+    for (uint64_t event[16]; !told_to_quit; show.frames++) {
+        int width, height;
+        while (sdl.PollEvent(event)) ;
+        const int told = atomic_exchange(&told_to_show, 0);
+        if (told) sdl.SetWindowFullscreen(window, told == SIGUSR1);
+        sdl.GetWindowSizeInPixels(window, &width, &height);
+        scissor(0, 0, width, height);
+        clear_colour(0.2f, 0.2f, 0.25f, 1);
+        clear(0x4000 /* GL_COLOR_BUFFER_BIT */);
+        for (unsigned i = 0; i < CELLS; i++) {
+            const unsigned colour = stamp_colour(show.frames, i);
+            scissor(STRIP_X + i * CELL, height - 2 * CELL, CELL, 2 * CELL);
+            clear_colour(colour >> 2, colour >> 1 & 1, colour & 1, 1);
+            clear(0x4000);
+        }
+        if (!sdl.GL_SwapWindow(window)) die("SDL_GL_SwapWindow", 0);
+        if (pause_ms) usleep(pause_ms * 1000);
+    }
+    return shown();
 }
 
 /* ---- big: GPU memory from every heap while other programs grow ---- */
@@ -859,7 +961,9 @@ int main(int argc, char **argv)
     if (argc == 4 && !strcmp(argv[1], "files")) return files(argv[2], strtoull(argv[3], NULL, 0));
     if (argc == 8 && !strcmp(argv[1], "play"))
         return play(argv[2], strtoull(argv[3], NULL, 0), strtoull(argv[4], NULL, 0), strtoull(argv[5], NULL, 0), atoi(argv[6]), atoi(argv[7]));
+    if (argc == 3 && !strcmp(argv[1], "show")) return show_only(argv[2]);
+    if (argc == 5 && !strcmp(argv[1], "frames")) return frames(argv[2], atoi(argv[3]), argv[4]);
     if (argc == 5 && !strcmp(argv[1], "big")) return big(strtoull(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), atoi(argv[4]));
-    fprintf(stderr, "usage: game_load files DIR MIB | play DIR GPU_MIB OWN_MIB READ_MIB LEVELS BUFFERS | big MIB GROW_MIB HOLD_S\n");
+    fprintf(stderr, "usage: game_load files DIR MIB | play DIR GPU_MIB OWN_MIB READ_MIB LEVELS BUFFERS | show TITLE | frames wayland|x11 PAUSE_MS TITLE | big MIB GROW_MIB HOLD_S\n");
     return 2;
 }
