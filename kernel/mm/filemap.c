@@ -46,6 +46,7 @@
 #include <linux/swap_disk.h>
 #include <linux/migrate.h>
 #include <linux/pipe_fs_i.h>
+#include <linux/read_early.h>
 #include <linux/splice.h>
 #include <linux/rcupdate_wait.h>
 #include <linux/sched/mm.h>
@@ -2622,7 +2623,7 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 	int i, error = 0;
 	bool writably_mapped;
 	loff_t isize, end_offset;
-	loff_t last_pos = ra->prev_pos;
+	loff_t last_pos;
 
 	if (unlikely(iocb->ki_pos >= inode->i_sb->s_maxbytes))
 		return 0;
@@ -2630,6 +2631,15 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 		return 0;
 
 	iov_iter_truncate(iter, inode->i_sb->s_maxbytes - iocb->ki_pos);
+	if (iov_iter_count(iter) >= READ_EARLY_MIN) {
+		already_read += read_early(iocb, iter);
+		if (!iov_iter_count(iter)) {
+			file_accessed(filp);
+			read_early_done();
+			return already_read;
+		}
+	}
+	last_pos = ra->prev_pos;
 	folio_batch_init(&fbatch);
 
 	do {
@@ -2716,6 +2726,8 @@ put_folios:
 
 	file_accessed(filp);
 	ra->prev_pos = last_pos;
+	if (already_read >= READ_EARLY_MIN)
+		read_early_done();
 	return already_read ? already_read : error;
 }
 EXPORT_SYMBOL_GPL(filemap_read);

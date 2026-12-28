@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""How fast one thread gets a game's 256 KiB pieces from the main disk, on the model of the console's disk, in the core VM (fixtures/game_reads.c).
+"""How fast one thread gets a game's 256 KiB pieces from the main disk, on the model of the console's disk, in the core VM (fixtures/game_reads.c, kernel/mm/read_early.c).
 
 The disk (blk_bfs=1) takes the times Borderlands 4's reads had on the console: core/dev/dev_blk_model.inc.  The CPU sharing is the console's too, see scripts/core-first-use.py.
 
-  gr-speed   pieces that follow each other, pieces from everywhere and the game's mix; one row each, times and MB/s
+  gr-speed   pieces that follow each other, pieces from everywhere and the game's mix, by turns with reads that wait for the disk (as before) and reads that don't
   gr-crowd   eight readers beside more memory than there is, every word compared
-  gr-broken  the disk image is cut short: a read() there returns the error, never wrong words and never a signal
+  gr-safe    what a program may do with a buffer, a file and itself while a read is on its way
+  gr-broken  the disk image is cut short: who uses what it read there gets SIGBUS, never wrong words
 
   python3 scripts/core-game-reads.py --slot N --tier 14 --smp 8 --ncpus 8 --ram-mib 1024 --blob build/<private>/lkl-core.bin --output artifacts/game-reads.jsonl
 """
@@ -25,7 +26,7 @@ common.C_FIXTURES = ('kmod_init', 'game_reads')
 REPEATS = int(os.environ.get('GAME_READS_REPEATS', '2'))
 PIECES = 400
 ORDERS = ('next', 'apart', 'game')
-DATA_MIB = REPEATS * len(ORDERS) * PIECES // 4
+DATA_MIB = (2 * REPEATS * len(ORDERS)) * PIECES // 4
 
 
 class GameReads(fu.FirstUse):
@@ -47,14 +48,22 @@ def suite(q):
     q.probe('make', 'make', fu.DISK, DATA_MIB)
 
     def speed():
-        first = 0
+        first, got = 0, {}
         for n in range(REPEATS):
             for order in ORDERS:
-                r = q.probe(f'{order}-{n}', 'run', order, PIECES, first, 32)
-                first += PIECES
-                q.emit(dict(kind='game-reads', order=order, result=r))
+                for early in (0, 1) if n % 2 == 0 else (1, 0):
+                    q.probe(f'{order}-{n}-early-{early}', 'early', early)
+                    r = q.probe(f'{order}-{n}-{early}', 'run', order, PIECES, first, 32)
+                    first += PIECES
+                    q.emit(dict(kind='game-reads', order=order, early=early, result=r))
+                    got.setdefault((order, early), []).append(r['mb_per_s'])
+        for order in ORDERS:
+            before, after = (sum(got[order, early]) / REPEATS for early in (0, 1))
+            q.check(f'gr-speed-{order}', after > before * 1.5, dict(before=before, after=after))
     q.gate('gr-speed', speed)
+    q.probe('early', 'early', 1)
     q.gate('gr-crowd', lambda: q.probe('crowd', 'crowd', 30, 700))
+    q.gate('gr-safe', lambda: q.probe('safe', 'safe'))
     bad = [line for line in q.logs('gr-log').splitlines() if th.BAD_KERNEL.search(line)]
     q.check('gr-kernel-log-clean', not bad, bad[:12])
 
@@ -71,7 +80,7 @@ def main():
         sys.argv += ['--cmdline', 'loglevel=7 blk_bfs=1 blk_bfs_block_us=260 blk_bfs_next_us=70 blk_bfs_map_shift=33']
     q = GameReads()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=0)
-    q.planned = ['k0-loader', 'gr-speed', 'gr-crowd', 'gr-broken']
+    q.planned = ['k0-loader', 'gr-speed', 'gr-crowd', 'gr-safe', 'gr-broken']
     return base.run_guarded(q, suite)
 
 

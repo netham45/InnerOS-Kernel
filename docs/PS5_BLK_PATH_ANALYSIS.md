@@ -111,8 +111,6 @@ Borderlands 4 reads through one thread, 256 KiB at a time.  From its traces (2,6
 * The game hands the thread a list: 60 % of its reads came in runs of four or more without a pause between them, each into another buffer.  Windows runs those side by side.  Wine has `read()`.
 * Sony's side takes them in parallel: 370 MB/s with one read of 256 KiB or more under way, 600 to 735 with two.  Reads of 64 KiB stop at 240.
 
-The core lets eight reads of 256 KiB run at once instead of three.  `read()` returns when its piece is there, as Linux's does.
-
-A `read()` of a big piece that returned before the disk had answered was in v0.1.369 and v0.1.370 (82f326413) and is out again: when the disk failed, the program had been told that all was well and got a
-signal and zeros, and Borderlands 4's main thread waited for ever for a page of such a read on the console.  What it had won in the core VM, on the disk model with the times above: pieces from everywhere 150 -> 393
-MB/s, the game's mix 200 -> 424, pieces that follow each other 304 -> 551.  An error can only be returned by a read that waits for its data.  `scripts/core-game-reads.py` measures the three orders and cuts the disk short.
+So a big read by a thread that has just finished another returns before the disk has answered (`kernel/mm/read_early.c`; `read_early=0` on the guest command line turns it off), and the core lets eight reads of
+256 KiB run at once instead of three.  In the core VM, on the disk model with the times above (`scripts/core-game-reads.py`): pieces that follow each other 304 -> 551 MB/s, pieces from everywhere
+150 -> 393, the game's mix 200 -> 424; a `read()` returns after 0.5 ms instead of 1.3.  On the console nothing of this has been measured yet.
