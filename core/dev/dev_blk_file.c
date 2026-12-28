@@ -180,7 +180,6 @@ struct blkc_cache {
 struct blkc_gate {
     void *lock;                  /* a few instructions at a time */
     u32 blocks, wblocks, maps, slow;     /* charged to running calls: blocks of reads, blocks of writes, map loads; calls that gave their share back */
-    u32 rlimit;                  /* most blocks of reads */
     u8 bfs;                      /* the files are on Sony's BFS: its block maps, its file lock and its reading ahead cost what dev_blk_cache.inc says; elsewhere there are none */
     struct blkc_ticket *rq, *wq, *run;
 };
@@ -2299,7 +2298,7 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
 #if LKL_CORE_TEST
         cache_bytes = lkl_core_user_option("blk_cache_mib", BLKC_BYTES >> 20) << 20;
 #endif
-        if (blkc_cache_init(&c->cache, cache_bytes) != 0 || blkc_gate_init(&c->gate, c->swap ? BLKC_READ_BLOCKS : BLKC_BULK_BLOCKS) != 0 || blkc_disk_get() != 0) {
+        if (blkc_cache_init(&c->cache, cache_bytes) != 0 || blkc_gate_init(&c->gate) != 0 || blkc_disk_get() != 0) {
             file_release(c);
             return LKL_ENOMEM;
         }

@@ -199,7 +199,6 @@ struct dev_blk {
     u32 worker_limit, writer_limit;
     u32 read_lanes;                     /* extra read-only workers on top of worker_limit */
     u32 lane_readers, read_misses;      /* of `readers`: on read lanes; needing a host call */
-    u32 lane_bulk;                      /* of `bulk_readers`: on read lanes, where they keep no writer from its worker */
     int token_waiter;                   /* a worker waits for a write token (counted in writers) */
     struct swl *swl;                    /* a swap disk's layout (dev_blk_swap.inc), NULL = the guest's sectors are the file's */
     struct blk_job **part_writer;         /* [be.stripe_parts], protected by lock */
@@ -941,10 +940,8 @@ blk_small_read_queue(struct blk_queue *q, struct blk_job *job)
 }
 
 static struct blk_job *
-blk_pick_read(struct dev_blk *b, int urgent_only, int lane)
+blk_pick_read(struct dev_blk *b, int urgent_only)
 {
-    /* The last worker of either kind is kept for short reads. */
-    const int bulk_full = lane ? b->lane_bulk + 1 >= b->read_lanes : b->bulk_readers - b->lane_bulk + b->writers >= b->worker_limit - 1;
     const int bulk_turn = b->reads.first != NULL && b->bulk_passed >= BLK_READ_PASSES;
     struct blk_job *prev, *j;
 
@@ -957,7 +954,7 @@ blk_pick_read(struct dev_blk *b, int urgent_only, int lane)
         const int small = turn != bulk_turn ? 0 : 1;
         struct blk_queue *q = small ? &b->small_reads : &b->reads;
 
-        if (!small && ((urgent_only && !bulk_turn) || bulk_full ||
+        if (!small && ((urgent_only && !bulk_turn) || b->bulk_readers + b->writers >= b->worker_limit - 1 ||
                        b->active_read_bytes >= BLK_BULK_READ_BYTES))
             continue;
         prev = NULL;
@@ -984,7 +981,6 @@ blk_pick_read(struct dev_blk *b, int urgent_only, int lane)
             b->read_misses += (u32)miss;
             if (!small) {
                 b->bulk_readers++;
-                b->lane_bulk += (u32)lane;
                 b->active_read_bytes += j->read_bytes;
                 b->bulk_passed = 0;
                 for (struct blk_job *w = b->small_reads.first; w != NULL; w = w->next)
@@ -1001,8 +997,6 @@ blk_pick_read(struct dev_blk *b, int urgent_only, int lane)
             blk_profile_take(b, j);
 #endif
             b->readers++;
-            j->on_lane = (u8)lane;
-            b->lane_readers += (u32)lane;
             j->read_next = b->active_reads;
             b->active_reads = j;
             if ((b->writes.first != NULL || b->swl != NULL) && b->read_streak < BLK_READ_BURST)
@@ -1141,7 +1135,7 @@ blk_pick_write(struct dev_blk *b, int dead, int token)
 #endif
         return NULL;
     }
-    if (b->writers + b->bulk_readers - b->lane_bulk >= b->worker_limit - 1) {
+    if (b->writers + b->bulk_readers >= b->worker_limit - 1) {
 #if DEV_BLK_PROFILE
         if (q->first != NULL)
             b->profile.queue.cap_shared++;
@@ -1396,7 +1390,7 @@ blk_token_put(struct blk_worker *w)
 static int
 blk_write_wanted(const struct dev_blk *b)
 {
-    return b->writers < b->writer_limit && b->writers + b->bulk_readers - b->lane_bulk < b->worker_limit - 1 &&
+    return b->writers < b->writer_limit && b->writers + b->bulk_readers < b->worker_limit - 1 &&
            (b->swl != NULL ? swl_writes_ready(b->swl) : b->writes.first != NULL);
 }
 
@@ -1450,7 +1444,7 @@ pick_runnable(struct blk_worker *w, int dead, struct swl_buf **swap)
         if (w->want_token)
             return NULL;                /* this worker queues for the token; reads go on the others */
     }
-    if (b->small_reads.first != NULL && (j = blk_pick_read(b, 1, 0)) != NULL) {
+    if (b->small_reads.first != NULL && (j = blk_pick_read(b, 1)) != NULL) {
 #if DEV_BLK_PROFILE
         if (b->writes.first != NULL)
             b->profile.queue.read_first++;
@@ -1458,14 +1452,14 @@ pick_runnable(struct blk_worker *w, int dead, struct swl_buf **swap)
         return j;
     }
     if (b->read_streak < BLK_READ_BURST || b->writes.first == NULL) {
-        j = blk_pick_read(b, 0, 0);
+        j = blk_pick_read(b, 0);
 #if DEV_BLK_PROFILE
         if (j != NULL && b->writes.first != NULL)
             b->profile.queue.read_first++;
 #endif
         return j != NULL ? j : blk_take_write(w, 0, swap);
     }
-    return blk_pick_read(b, 0, 0);
+    return blk_pick_read(b, 0);
 }
 
 /* Under b->lock. Leave completed cache entries in the ring until its allocation-order prefix is done. */
@@ -1845,7 +1839,6 @@ blk_complete(struct dev_blk *b, struct blk_job *job, int st, lkl_u64 take, lkl_u
         b->read_misses -= job->miss;
         if (job->read_bytes > BLK_SMALL_READ_BYTES) {
             b->bulk_readers--;
-            b->lane_bulk -= job->on_lane;
             b->active_read_bytes -= job->read_bytes;
         }
     }
@@ -1939,13 +1932,17 @@ blk_worker(void *arg)
             swl_serve(worker);
             continue;
         }
-        job = worker->read_only ? (!lkl_host_is_dead() ? blk_pick_read(b, 0, 1) : NULL) :
+        job = worker->read_only ? (!lkl_host_is_dead() ? blk_pick_read(b, 0) : NULL) :
               !lkl_host_is_dead() && b->fanouts != NULL &&
               b->writes.first != NULL && b->read_streak >= BLK_READ_BURST ?
               blk_take_write(worker, 0, &swap) : NULL;
+        if (job != NULL && worker->read_only) {
+            job->on_lane = 1;
+            b->lane_readers++;
+        }
         if (job == NULL && swap == NULL && !worker->read_only && !lkl_host_is_dead() && b->fanouts != NULL &&
             b->small_reads.first != NULL)
-            job = blk_pick_read(b, 1, 0);
+            job = blk_pick_read(b, 1);
         /* A piece worker borrows an idle lane, not another scheduler slot.
          * Its parent retains the part reservations and is the only completion.
          * Borrowers never take the last lane: a short read still finds a worker

@@ -101,16 +101,3 @@ So at most ~46 % of the host call is device time; 30 % is waiting for a BFS temp
 Concurrency: in-flight host reads (calls x avg latency / window) were 1.9, 0.9 and 2.8 in the busiest windows while the guest had ~10 tasks in D state (load 10-15), PSI io some 10-56 %: the guest keeps only 1-3 requests outstanding, so throughput = outstanding / latency = 1.3-1.7 k IOPS (the observed ceiling).  Native Linux on kvmhost scales linearly to QD 8 (`fixtures/blk_probe.c`: QD1 4 KiB 0.19 ms, QD8 22.8 k IOPS).  The guest side is thrashing (MemAvailable 150-600 MB of 3.9 GB MemTotal, 1-5 k major faults/s, file refaults up to 17 k pages/s = 68 MB/s, `Zswap` 690 MB holding 1.5 GB): every fault is one synchronous read, so loading time is (faults) x (BFS latency).  The core's I/O threads are LKL kthreads at 680 (`pri thr`), above gpud's 700: priority is not why reads stall during compile storms; the host-side waits above are.
 
 Not changed: nothing in the core's read path limits this (reads have 8 + 2 lanes, FIFO within size class).  Candidates that need console A/B, none built: `LKL_READAHEAD_KB` (the guest's `read_ahead_kb`, never set; larger sequential reads amortise the 0.3-0.5 ms fixed cost, at the price of page cache the guest does not have), 64 KiB-aligned reads to see whether BFS then skips the temp buffer.
-
-## 8. A game's 256 KiB reads: why one at a time, and what changed
-
-Borderlands 4 reads through one thread, 256 KiB at a time.  From its traces (2,600 such reads) and a live look at the thread:
-
-* A read that starts somewhere new takes 1.4 ms (median): 0.03 from the guest to Sony's call, 1.2 in that call, 0.01 back.  One that continues the last takes 0.24, Sony having read ahead.
-* The guest sends each read as one request, and the core makes 1.1 calls of it.  Nothing is split or queued; there is one read under way because the thread asks for the next after the last is done.
-* The game hands the thread a list: 60 % of its reads came in runs of four or more without a pause between them, each into another buffer.  Windows runs those side by side.  Wine has `read()`.
-* Sony's side takes them in parallel: 370 MB/s with one read of 256 KiB or more under way, 600 to 735 with two.  Reads of 64 KiB stop at 240.
-
-So a big read by a thread that has just finished another returns before the disk has answered (`kernel/mm/read_early.c`; `read_early=0` on the guest command line turns it off), and the core lets eight reads of
-256 KiB run at once instead of three.  In the core VM, on the disk model with the times above (`scripts/core-game-reads.py`): pieces that follow each other 304 -> 551 MB/s, pieces from everywhere
-150 -> 393, the game's mix 200 -> 424; a `read()` returns after 0.5 ms instead of 1.3.  On the console nothing of this has been measured yet.
