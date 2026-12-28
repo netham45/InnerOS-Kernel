@@ -336,6 +336,7 @@ int main(int argc, char **argv)
 #endif
     if (only == NULL || strcmp(only, "async_status_overtake") == 0) RUN(test_async_status_overtake);
     if (only == NULL || strcmp(only, "async_status_share_order") == 0) RUN(test_async_status_share_order);
+    if (only == NULL || strcmp(only, "async_status_peer_order") == 0) RUN(test_async_status_peer_order);
     if (only == NULL || strcmp(only, "async_status_venus_not_held") == 0) RUN(test_async_status_venus_not_held);
     if (only == NULL || strcmp(only, "unref_create_overtake") == 0) RUN(test_unref_create_overtake);
     if (only == NULL || strcmp(only, "inplace_stream_single_submit") == 0) RUN(test_inplace_stream_single_submit);

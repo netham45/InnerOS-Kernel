@@ -708,6 +708,7 @@ struct gpu_evt {
 struct gpu_job {
     struct gpu_job *next;           /* inbox / free list / ring FIFO */
     u64 order;                      /* control queue order across deferred FIFOs */
+    u32 slot;                       /* its context's slot when it was last looked at (job_waits), GPU_CTX_TABLE without one */
     struct dev_vreq *req;
 #if LKL_CORE_TEST
     u8 completed;                   /* host-test builds: dev_virtio_req_complete() was called for req */

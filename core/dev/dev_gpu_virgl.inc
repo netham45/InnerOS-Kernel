@@ -1687,7 +1687,7 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
                 dep = q;
             /* An attach waits there behind another program's attach of the same new image: what its context sends next names the image and must not overtake it. */
             for (const struct gpu_job *p = q->ret_head; c != NULL && dep == NULL && p != NULL && p->order < j->order; p = p->next)
-                if (p->hdr.ctx_id == c->id)
+                if (job_follows(g, j, p))
                     dep = q;
             continue;
         }
@@ -1709,7 +1709,7 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
             dep = q;
         } else if (c != NULL) {
             for (struct gpu_job *p = q->ret_head; p != NULL && p->order < j->order; p = p->next)
-                if (p->hdr.ctx_id == c->id) {
+                if (job_follows(g, j, p)) {
                     dep = q;
                     break;
                 }
@@ -1792,7 +1792,7 @@ retire_anchor_busy(struct gpu_dev *g, struct gpu_job *j)
 
     if (j->hdr.ctx_id != 0)
         for (const struct gpu_job *q = g->anchor_head; q != NULL && q->order < j->order; q = q->next)
-            if (q->hdr.ctx_id == j->hdr.ctx_id)
+            if (job_follows(g, j, q))
                 needs_anchor = 1;
     r = id != 0 ? res_find(g, id) : NULL;
     if (id != 0 && retire_queue_uses(g, g->anchor_head, j, id, r))

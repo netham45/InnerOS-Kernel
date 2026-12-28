@@ -1742,6 +1742,31 @@ ctx_share_note(struct gpu_dev *g, const struct gpu_res *r, u32 slot)
     }
 }
 
+/* It draws from or into resources of its context, or copies between them and the guest's memory. */
+static int
+draw_job(const struct gpu_job *j)
+{
+    return j->hdr.type == VGPU_CMD_SUBMIT_3D || j->hdr.type == VGPU_CMD_TRANSFER_TO_HOST_3D || j->hdr.type == VGPU_CMD_TRANSFER_FROM_HOST_3D;
+}
+
+/* Must `j` stay behind the earlier job `q`, which waits somewhere (parked behind a context, a retirement, the anchor or a held region)?  They are of one context, or both draw and their contexts share a resource:
+ * the control queue's order is all the guest has between two GL programs (ctx_share_note).  A program draws into its buffer again as soon as the compositor's stream that reads it is in the queue: overtaken, that
+ * stream reads the later frame, and the screen goes on with the older ones.  Whoever waits here waits for an earlier job, so nothing waits in a circle. */
+static int
+job_follows(const struct gpu_dev *g, const struct gpu_job *j, const struct gpu_job *q)
+{
+    const struct gpu_ctx *c, *o;
+
+    if (j->hdr.ctx_id == 0 || q->hdr.ctx_id == j->hdr.ctx_id)
+        return j->hdr.ctx_id != 0;
+    if (!draw_job(j) || !draw_job(q) || j->slot >= GPU_CTX_TABLE || q->slot >= GPU_CTX_TABLE)
+        return 0;
+    c = &g->ctx[j->slot];
+    o = &g->ctx[q->slot];
+    /* (Venus programs order their work with fences: job_waits) */
+    return o->id == q->hdr.ctx_id && c->capset_id != GPU_CAPSET_ID && o->capset_id != GPU_CAPSET_ID && (c->share[q->slot / 64u] >> (q->slot % 64u) & 1u);
+}
+
 /* The context slot is released: it shares nothing any more. */
 static void
 ctx_share_clear(struct gpu_dev *g, u32 slot)
@@ -2868,7 +2893,7 @@ ctx_replay_all(struct gpu_dev *g, struct gpu_ctx *c)
     ctx_replay(g, c, 0);
 }
 
-/* The queue that holds an earlier job of context `id` (a parked job waits in its own context's queue or in a PEER's: handle_job), NULL when none of its jobs is parked. */
+/* The queue that holds an earlier job `j` must not overtake (a parked job waits in its own context's queue or in a PEER's: handle_job), NULL when there is none. */
 static struct gpu_ctx *
 ctx_parked_queue(struct gpu_dev *g, const struct gpu_job *j)
 {
@@ -2881,7 +2906,7 @@ ctx_parked_queue(struct gpu_dev *g, const struct gpu_job *j)
         if (q->state != GC_LIVE)
             continue;
         for (dj = q->dq_head; dj != NULL && dj->order < j->order; dj = dj->next)
-            if (dj->hdr.ctx_id == j->hdr.ctx_id)
+            if (job_follows(g, j, dj))
                 return q;
     }
     return NULL;
@@ -5713,7 +5738,7 @@ gpu_hold_blocks(struct gpu_dev *g, const struct gpu_job *j)
     for (q = g->hq_head; q != NULL && q->order < j->order; q = q->next) {
         const struct gpu_ctx *writer;
 
-        if ((cid != 0 && cid == q->hdr.ctx_id) || (rid != 0 && rid == job_resource(q)) || (scanout_job(type) && scanout_job(q->hdr.type)) || (anchor && q->hdr.ctx_id == 0) || (mem_job(type) && mem_job(q->hdr.type)))
+        if (job_follows(g, j, q) || (rid != 0 && rid == job_resource(q)) || (scanout_job(type) && scanout_job(q->hdr.type)) || (anchor && q->hdr.ctx_id == 0) || (mem_job(type) && mem_job(q->hdr.type)))
             return 1;
         if (r != NULL && writes && q->hdr.type == VGPU_CMD_SUBMIT_3D && (writer = ctx_find(g, q->hdr.ctx_id)) != NULL && res_has_import(r, ctx_slot(g, writer)))
             return 1;
@@ -5763,6 +5788,9 @@ scanout_blob_dependency(struct gpu_dev *g, struct gpu_job *j)
 static int
 job_waits(struct gpu_dev *g, struct gpu_job *j)
 {
+    const struct gpu_ctx *own = ctx_find(g, j->hdr.ctx_id);
+
+    j->slot = own != NULL ? ctx_slot(g, own) : GPU_CTX_TABLE;
     if (g->holds != NULL && (gpu_hold_blocks(g, j) || !gpu_spare_ready(g))) {   /* no thread could take over (no memory for one): it waits its turn, never the device */
         if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
             sc_flush_enter_tl0(g, j);
@@ -5859,7 +5887,8 @@ job_waits(struct gpu_dev *g, struct gpu_job *j)
         if (pc != NULL && pc->state == GC_LIVE) {
             /* A context's jobs run in the guest's order (R26: `Illegal resource 424`).  An earlier job of this context that is still parked (in its own queue or in a PEER's) must run first, and jobs of one context can
              * be parked in DIFFERENT queues (the peer search takes the first pending peer; a replayed job parks again behind whichever peer is pending then), which replay in the order the statuses complete, not the
-             * order the jobs arrived (the attach of a resource ran after the stream that names it).  So: a job of a context that has parked jobs goes behind them, in the queue that holds them. */
+             * order the jobs arrived (the attach of a resource ran after the stream that names it).  So: a job of a context that has parked jobs goes behind them, in the queue that holds them.  A stream also goes
+             * behind the parked streams of the contexts it shares a resource with: the compositor's, parked behind one program's, is not overtaken by another program's (job_follows). */
             struct gpu_ctx *fq = ctx_parked_queue(g, j);
 
             if (fq != NULL) {

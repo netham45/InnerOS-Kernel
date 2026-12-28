@@ -2917,7 +2917,7 @@ static void test_virgl_default_context_reuse(void)
     CHECK(vg_wait(&done, &used, 4000) == 0 && resp_type(&done) == VR_OK);
     CHECK(vg_wait(&again, &used, 4000) == 0 && resp_type(&again) == VR_OK);
     CHECK(vg_wait(&old, &used, 4000) == 0 &&
-          expect_fence(&old, VR_UNSPEC, 101, 61, 0));
+          expect_fence(&old, VR_OK, 101, 61, 0));  /* the server's proof that the connection's work has run answers it */
     srv_signal(old_conn, 1, 101);                 /* a late signal of the closed connection */
     CHECK(virgl_xfer(VC_GET_3D, 61, 170, box, 0, 64, 512) == VR_UNSPEC);
     CHECK(c_res(VC_ATTACH, 61, 170) == VR_OK); /* new context imports explicitly */
@@ -2938,7 +2938,7 @@ static void test_virgl_default_context_reuse(void)
     CHECK(vg_wait(&again, &used, 4000) == 0 && resp_type(&again) == VR_BAD_CTX);
     CHECK(vg_wait(&done, &used, 4000) == 0 && resp_type(&done) == VR_OK);
     CHECK(vg_wait(&old, &used, 4000) == 0 &&
-          expect_fence(&old, VR_UNSPEC, 103, 61, 0));
+          expect_fence(&old, VR_OK, 103, 61, 0));
     CHECK(c_ctx_create(61, 0) == VR_OK);
     __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
     fresh = c_submit_post(61, 0, VF_FENCE | VF_RING, 104, &word, 4, 4, 1);
@@ -3693,6 +3693,41 @@ static void test_async_status_share_order(void)
     __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
     gpu_down();
     check_baseline("async-status-share-order");
+}
+
+/* A program (73) draws its next frame into a buffer the compositor (72) read last.  The compositor's stream is not at the server yet: it waits for the status of another program (71) it shares a buffer with.  The
+ * program shares nothing with 71, and must wait all the same: overtaking the compositor's stream it would put a later frame into the picture that is being made. */
+static void test_async_status_peer_order(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    u32 ma = as_stream_marker(1), mk = as_stream_marker(2), mb = as_stream_marker(3), mo = as_stream_marker(4), used;
+    struct vreq qa, qk, qb;
+    long long t0;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(71, 2) == VR_OK && c_ctx_create(72, 2) == VR_OK && c_ctx_create(73, 2) == VR_OK && c_ctx_create(74, 2) == VR_OK);
+    CHECK(virgl_create(951, SF_XRGB, 16, 8) == VR_OK && virgl_create(952, SF_XRGB, 16, 8) == VR_OK);
+    CHECK(c_res(VC_ATTACH, 71, 951) == VR_OK && c_res(VC_ATTACH, 72, 951) == VR_OK);
+    CHECK(c_res(VC_ATTACH, 72, 952) == VR_OK && c_res(VC_ATTACH, 73, 952) == VR_OK);
+    srv_misbehave(MB_DELAY, 0x109, 1);
+    t0 = now_ns();
+    qa = c_submit_post(71, 0, 0, 0, &ma, 4, 4, 1);
+    usleep(60000);                                                                     /* its status is 300 ms away */
+    qk = c_submit_post(72, 0, 0, 0, &mk, 4, 4, 1);
+    usleep(20000);
+    qb = c_submit_post(73, 0, 0, 0, &mb, 4, 4, 1);
+    usleep(20000);
+    CHECK(c_submit(74, 0, 0, &mo, 4) == VR_OK && now_ns() - t0 < 250000000ll);         /* a program that shares nothing with any of them waits for nobody */
+    CHECK(vg_wait(&qa, &used, 5000) == 0 && resp_type(&qa) == VR_OK);
+    CHECK(vg_wait(&qk, &used, 5000) == 0 && resp_type(&qk) == VR_OK);
+    CHECK(vg_wait(&qb, &used, 5000) == 0 && resp_type(&qb) == VR_OK);
+    CHECK(srv_submit_before_submit(mk, mb));
+    CHECK(gpu_as.failed == 0 && gs().ctx_lost == 0);
+    CHECK(c_ctx_destroy(71) == VR_OK && c_ctx_destroy(72) == VR_OK && c_ctx_destroy(73) == VR_OK && c_ctx_destroy(74) == VR_OK);
+    __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline("async-status-peer-order");
 }
 
 /* A Venus context never waits for another context's pending SUBMIT_STATUS, even when they share a resource (a virgl pair keeps the control queue's order: test_async_status_share_order).

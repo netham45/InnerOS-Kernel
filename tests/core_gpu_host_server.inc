@@ -1166,6 +1166,23 @@ static int srv_attach_res_before_submit(u32 res, u32 marker)
     return att >= 0 && sub >= 0 && att < sub;
 }
 
+static int srv_submit_before_submit(u32 first, u32 second)
+{
+    int i, a = -1, b = -1;
+
+    pthread_mutex_lock(&S.mu);
+    for (i = 0; i < S.nlog; i++) {
+        if (S.log[i].cmd != 24 || S.log[i].w == NULL || S.log[i].len <= 9)
+            continue;
+        if (S.log[i].w[9] == first && a < 0)
+            a = i;
+        if (S.log[i].w[9] == second && b < 0)
+            b = i;
+    }
+    pthread_mutex_unlock(&S.mu);
+    return a >= 0 && b >= 0 && a < b;
+}
+
 /* The submit naming this resource must precede the negotiated retirement. */
 static int srv_submit_before_unref(u32 marker)
 {
