@@ -63,7 +63,7 @@ def cpu_model(value: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for action in ("up", "down", "reset", "sync", "run", "kmod-build", "savecore", "stage-inputs", "fragment-memory"):
+    for action in ("up", "room", "down", "reset", "sync", "run", "kmod-build", "savecore", "stage-inputs", "fragment-memory"):
         cmd = sub.add_parser(action)
         cmd.add_argument("--slot", type=int, choices=range(1, 7), required=True)
         cmd.add_argument("--host", default="kvmhost")
@@ -82,6 +82,10 @@ def main() -> int:
             cmd.add_argument("--forward", dest="forwards", action="append",
                              type=forward_ports, default=[], metavar="HOST_PORT:GUEST_PORT",
                              help="extra TCP forward bound only to 127.0.0.1 on kvmhost; repeatable")
+        if action == "room":
+            cmd.add_argument("--mem-mib", type=mem_mib, default=4096, help="says whether `up` with this much would fit now: exit 1 with the reason if not")
+            cmd.add_argument("--beside-mib", type=int, default=0, help="what else will be taken before that `up`")
+            cmd.add_argument("--free-mib", type=int, default=0, help="how much must be available in all")
         if action in ("up", "run", "kmod-build", "savecore", "stage-inputs", "fragment-memory"):
             cmd.add_argument("--timeout", type=int, default=300)
         if action == "sync":

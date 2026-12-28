@@ -7,8 +7,11 @@
     testbed/desktop/check.py image                                   # once: installs Bazzite on kvmhost, about 35 minutes
     testbed/desktop/check.py judge testbed/artifacts/desktop/RUN      # judges saved evidence again
 
-REV is a commit or tag (default: HEAD) of ~/ps5_wayland, ~/lkl-freebsd, ~/inneros/inneros-usbipd and ~/inneros/InnerOS-Launcher. The run itself is
-vm/run.py. It builds in one of three places (build-place.sh) and runs under /root/lanes/desk.lock. What runs, all of it the real thing unless said:
+REV is a commit or tag (default: HEAD) of ~/ps5_wayland, ~/lkl-freebsd, ~/inneros/inneros-usbipd and ~/inneros/InnerOS-Launcher. The check itself is
+taken from one commit as well (--testbed, default: HEAD): nobody's half-done edit gets into a run. --testbed working takes the files as they are now, to
+try a change of the check: no release result.
+It waits until kvmhost has the memory, then takes the locks it needs in /root/lanes together (take), builds in one of three places (build-place.sh) and in
+a VM, and runs vm/run.py in another. What runs, all of it the real thing unless said:
 Bazzite with KWin, Plasma and Steam, installed by the InnerOS installer -> the guest's Mesa -> our guest kernel (SMP) -> our core ->
 gpud with our virglrenderer patches -> Zink with our Mesa patches -> a Vulkan layer with RADV's own code for freed buffers -> lavapipe.
 gpud runs inside our compositor, built as for the PS5, and the pictures are what that compositor puts out, the pointer included.
@@ -21,6 +24,8 @@ memory limits, our PS5 loader, sleep, and real speed: the CPU draws the picture.
 The first run of a version builds it (on kvmhost and in the VM); later runs reuse it. Evidence: testbed/artifacts/desktop/RUN/.
 Exit status 0: PASS, 1: FAIL, 2: no result (a part was left out, or the check itself didn't work)."""
 import argparse
+import atexit
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -35,10 +40,11 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
+TREE = HERE.parent.parent                   # what this check consists of: the working tree, or a copy of one commit (from_commit)
+ROOT = Path(os.environ.get('TB_REPO') or TREE)      # the repository
 FRONTEND = Path(os.environ.get('TB_FRONTEND') or Path.home() / 'ps5_wayland')
 USBIPD, LAUNCHER = Path.home() / 'inneros/inneros-usbipd', Path.home() / 'inneros/InnerOS-Launcher'
-sys.path[:0] = [str(ROOT / 'scripts/kvm-kmod')]
+sys.path[:0] = [str(TREE / 'scripts/kvm-kmod')]
 from vm_key import resolve_ssh_key  # noqa: E402
 
 HOST = 'kvmhost'
@@ -50,7 +56,10 @@ BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS = 4, 4096, 8192, 4
 GUEST_CPUS, VM_CPUS = 6, 8                  # two more for what the console's GPU does: without them the guest's own stand still for up to 0.1 s, and 10 are more than kvmhost has free
 GUEST_MIB, HOST_MIB = int(os.environ.get('TB_GUEST_MIB') or 10240), 736     # the guest's memory as on the console, GPU memory included; the host's own GPU memory
 VM_MIB = GUEST_MIB + 2560
+FILES_MIB, ROOM_MIB = 2304, VM_MIB + 7168   # the game's files in memory (fast_disks); with them, the swap disk and the VM itself
 OTHER_LIMIT = 'systemd-run --scope -q --slice=build.slice -p MemoryMax=2G -p CPUQuota=400%'
+# build-place.sh gives every build the same: what an earlier core compiled is not compiled again
+CCACHE = 'CORE_COMPILER_CACHE=ccache CCACHE_BASEDIR=/root CCACHE_NOHASHDIR=true'
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
             '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=8']
 VM_KEY = str(resolve_ssh_key(ROOT))
@@ -121,6 +130,10 @@ class Broken(Exception):
     """The check itself failed: no verdict about the build."""
 
 
+class NoRoom(Broken):
+    """Somebody else took the memory meanwhile."""
+
+
 def log(*parts):
     print(time.strftime('%H:%M:%S'), *parts, flush=True)
 
@@ -141,7 +154,12 @@ def vm(command, **kw):
 
 
 def harness(*argv, timeout=900):
-    r = run([sys.executable, str(ROOT / 'scripts/kvm-kmod.py'), argv[0], '--slot', str(SLOT), *argv[1:]], timeout=timeout, check=False)
+    until = time.monotonic() + 300
+    while True:
+        r = run([sys.executable, str(TREE / 'scripts/kvm-kmod.py'), argv[0], '--slot', str(SLOT), *argv[1:]], timeout=timeout, check=False)
+        if '"lock_wait_timed_out": true' not in r.stdout or time.monotonic() > until:
+            break
+        time.sleep(5)                       # another command is at work on this VM
     if r.returncode:
         try:
             error = json.loads(r.stdout.strip().splitlines()[-1])['error']
@@ -169,7 +187,7 @@ def core_blob(rev, name, options):
     stage_sources(ROOT, rev, src)
     kvm(f"cd {src} && {CORE_EDIT} && printf '\\nCORE_CFLAGS += {options}\\n' >> core/build/core.mk && git init -q && git add -A && "
         f"git -c user.name=testbed -c user.email=testbed@localhost commit -q -m '{rev}'")
-    r = kvm(f'cd {src} && {OTHER_LIMIT} nice make core-blob PRIVATE=dgate LKL_CORE_TEST=1 CORE_SMP=1 CORE_USBIP=1 CORE_JOBS={BUILD_CPUS} INNEROS_PROFILE={PROFILE} '
+    r = kvm(f'cd {src} && {CCACHE} {OTHER_LIMIT} nice make core-blob PRIVATE=dgate LKL_CORE_TEST=1 CORE_SMP=1 CORE_USBIP=1 CORE_JOBS={BUILD_CPUS} INNEROS_PROFILE={PROFILE} '
             f'CORE_LKL_SOURCE=/root/testbed/src/lkl.git > {STORE}/{name}.log 2>&1; echo EXIT=$?; tail -20 {STORE}/{name}.log', timeout=3000)
     if 'EXIT=0' not in r.stdout:
         raise Broken(f'the core did not build:\n{r.stdout[-3000:]}')
@@ -219,17 +237,21 @@ def prepare(core_rev, frontend_rev, usbipd_rev):
                 finally:
                     place.terminate()
         # the rest is made in the build VM, by one check at a time
-        held.append(lane('build-vm'))
-        missing = [n for n in pieces if not have(n)]
+        use_slot(BUILD_SLOT)
+        missing = []
+
+        def start():
+            missing[:] = [n for n in pieces if not have(n)]
+            if missing:
+                vm_up(BUILD_VM_MIB, BUILD_CPUS, disks=False)
+        held.append(take(('build-vm',), BUILD_VM_MIB, BUILD_ROOM_MIB, 0, start))
         if missing:
-            room(BUILD_ROOM_MIB)                            # a session's swap disk may still be growing
-            use_slot(BUILD_SLOT)
             try:
                 build_pieces(usbipd_rev, frontend_rev, pieces, missing)
             finally:
                 harness('reset', timeout=300)
-                use_slot(slot)
     finally:
+        use_slot(slot)
         for lock in held:
             lock.terminate()
     return pieces
@@ -237,7 +259,6 @@ def prepare(core_rev, frontend_rev, usbipd_rev):
 
 def build_pieces(usbipd_rev, frontend_rev, pieces, missing):
     core, mesa, frontend, usbipd = pieces
-    vm_up(BUILD_VM_MIB, BUILD_CPUS, disks=False)
     kvm(f'renice -n 10 -g $(ps -o pgid= -p $(cat /root/klkl/slot{SLOT}/qemu.pid)) >/dev/null; renice -n 10 -p $(cat /root/klkl/slot{SLOT}/qemu.pid) >/dev/null', check=False)
     load([n for n in pieces if n not in missing])
     build(core, mesa, frontend, frontend_rev, missing)
@@ -252,9 +273,6 @@ def load(pieces):
     vm(f'mkdir -p {TB}/src {TB}/runs {TB}/testbed')
     run(['rsync', '-a', '--delete', '--exclude=__pycache__', '--exclude=artifacts', '--exclude=archives', '-e', shlex.join(VM_SSH), f'{HERE.parent}/',
          f'root@127.0.0.1:{TB}/testbed/'], timeout=300)
-    # what is compiled into the frontend comes from the head commit, as the frontend does: someone may be editing it
-    archive = subprocess.Popen(['git', '-C', str(ROOT), 'archive', TESTBED, *BED], stdout=subprocess.PIPE)
-    run([*VM_SSH, 'root@127.0.0.1', f'cd {TB} && rm -rf testbed/desktop/bed testbed/desktop/layer && tar -xf -'], stdin=archive.stdout, timeout=300)
     for name in pieces:
         kvm(f'{HOST_TO_VM} root@127.0.0.1 tar -C {TB} -xf - < {STORE}/pieces/{name}.tar', timeout=1200)
 
@@ -287,14 +305,13 @@ def digest(*texts):
     return hashlib.sha256('\0'.join(texts).encode()).hexdigest()[:8]
 
 
-BED = ('testbed/desktop/bed', 'testbed/desktop/layer')
 NOT_BUILT = ('testbed', 'docs', 'tests', '.github', '.gitignore', 'AGENTS.md', 'README.md', 'PLAN.md')
-TESTBED = 'HEAD'                            # the revision they come from: nobody's half-done edit gets into a build
 
 
 def bed_id():
     """The test bed's own code that is compiled into the frontend's pieces."""
-    return digest(*(git(ROOT, 'rev-parse', f'{TESTBED}:{path}') for path in BED), (HERE / 'vm/compositor.py').read_text(), (HERE / 'vm/pieces.sh').read_text())
+    files = (p for folder in ('bed', 'layer') for p in sorted((HERE / folder).rglob('*')) if p.is_file())
+    return digest(*(part for p in files for part in (str(p.relative_to(HERE)), p.read_text())), (HERE / 'vm/compositor.py').read_text(), (HERE / 'vm/pieces.sh').read_text())
 
 
 PACKAGES = ('ca_root_nss meson ninja pkgconf python3 py312-pyyaml vulkan-headers vulkan-loader libdrm libepoxy libepoll-shim mesa-libs mesa-dri git gmake '
@@ -316,15 +333,15 @@ def vm_up(mib, cpus=VM_CPUS, disks=True):
     harness('reset', timeout=300)
     log(f'starting the VM: slot {SLOT}, {mib} MiB, {cpus} CPUs')
     data = ('--data-disk', f'{STORE}/image/bazzite.raw', *fast_disks(mib), '--usb-stick', f'{STORE}/stick{SLOT}.img') if disks else ()
-    for attempt in range(60):
-        try:
-            return harness('up', '--tier', '14', '--mem-mib', str(mib), '--smp', str(cpus), '--timeout', '300', '--base-image', base, *data)
-        except Broken as error:
-            if not re.search('insufficient free memory|another big VM', str(error)) or attempt == 59:
-                raise
-            if not attempt:
-                log(f'waiting for room on {HOST}: {error}')
-            time.sleep(30)
+    try:
+        harness('up', '--tier', '14', '--mem-mib', str(mib), '--smp', str(cpus), '--timeout', '300', '--base-image', base, *data)
+    except Broken as error:
+        raise NoRoom(str(error)) if re.search(NO_ROOM, str(error)) else error
+
+
+def vm_gone():
+    harness('reset', timeout=300)
+    kvm(f'rm -rf /dev/shm/dgate-slot{SLOT} {STORE}/upper{SLOT}.raw')
 
 
 def game_disk():
@@ -342,31 +359,78 @@ def fast_disks(vm_mib):
     swap disk are in memory (only what is written: 4 GiB of swap in this run); what the guest writes to its root goes to a file, past kvmhost's memory, and
     an fsync waits for no disk."""
     ram, files = f'/dev/shm/dgate-slot{SLOT}', game_disk()
-    kvm(f'rm -rf {ram}')
-    room(vm_mib + 7168)
-    kvm(f'mkdir {ram} && cp {files} {ram}/game-files.raw && truncate -s 8G {ram}/swap.raw && rm -f {STORE}/upper{SLOT}.raw && '
+    kvm(f'rm -rf {ram}; mkdir {ram} && cp {files} {ram}/game-files.raw && truncate -s 8G {ram}/swap.raw && rm -f {STORE}/upper{SLOT}.raw && '
         f'truncate -s $(stat -c %s {STORE}/image/bazzite.raw) {STORE}/upper{SLOT}.raw', timeout=300)
     return '--data-disk', f'{ram}/game-files.raw', '--scratch-disk', f'{ram}/swap.raw', '--scratch-disk', f'{STORE}/upper{SLOT}.raw'
 
 
-def room(mib):
-    """Waits until kvmhost has this much memory free."""
-    noted = False
-    while int(kvm("awk '/MemAvailable/ { print $2 }' /proc/meminfo").stdout) >> 10 < mib:
-        if not noted:
-            log(f'waiting until {HOST} has {mib} MiB free')
-        noted = True
-        time.sleep(15)
+NO_ROOM = 'insufficient free memory|another big VM|VM RAM budget exceeded'         # what scripts/kvm-kmod/remote.py says when a VM doesn't fit
 
 
-def lane(name):
-    """Holds /root/lanes/NAME.lock on kvmhost until the returned process ends."""
-    return hold(f'the lock {name}', f'flock /root/lanes/{name}.lock')
+def no_room(vm_mib, room_mib, files_mib):
+    """Why this slot's VM doesn't fit on kvmhost now, or ''. What an earlier run of this slot left behind goes before ours starts, so it counts as free."""
+    left = int(kvm(f'du -sm /dev/shm/dgate-slot{SLOT} 2>/dev/null | cut -f 1').stdout or 0)
+    try:
+        harness('room', '--mem-mib', str(vm_mib), f'--beside-mib={files_mib - left}', f'--free-mib={room_mib - left}')
+    except Broken as error:
+        if not re.search(NO_ROOM, str(error)):
+            raise
+        return str(error)
+    return ''
 
 
-def hold(what, command):
+# TAKE LOCK...: all of these locks or none. While one is busy it waits in that one's queue and holds no other, so the short jobs go on. Where two are always
+# busy by turns that never ends, so ten minutes after its first try it keeps what it gets, for ten minutes at most: then it may be waiting for somebody who
+# waits for it. Gives all but the first back when it is sent a line, and those too when its input ends.
+TAKE = r'''cd /root/lanes || exit; n=$# wait=1 tried= i=0
+for lock; do i=$((i + 1)); eval "exec $((20 + i))>> $lock.lock"; done
+drop() { for ((i = 1; i <= n; i++)); do flock -u $((20 + i)); done; }
+all() {
+    if [ "$tried" ] && ((SECONDS - tried > ${TAKE_PATIENCE:-600})); then
+        tried=$SECONDS
+        for ((i = 1; i <= n; i++)); do flock -w $((tried + 601 - SECONDS)) $((20 + i)) || return; done
+        return 0
+    fi
+    flock $((20 + wait)); tried=${tried:-$SECONDS}
+    for ((i = 1; i <= n; i++)); do ((i == wait)) || flock -n $((20 + i)) || { wait=$i; return 1; }; done
+}
+until all; do drop; done
+echo got; read -r && for ((i = 2; i <= n; i++)); do flock -u $((20 + i)); done; cat > /dev/null'''
+
+
+def take(names, vm_mib, room_mib, files_mib, start):
+    """Waits until the VM fits, takes the locks NAMES in /root/lanes together and calls start(), which starts it. When the memory went to somebody else
+    meanwhile it gives everything back and waits again. Returns the process that holds the locks until it ends. The checks do this one after the other."""
+    turn = hold('its turn', f'flock /root/lanes/{names[0]}.turn.lock')
+    try:
+        while True:
+            noted = ''
+            while why := no_room(vm_mib, room_mib, files_mib):
+                if not noted:
+                    log(f'waiting for memory on {HOST}, without a lock: {why}')
+                noted = why
+                time.sleep(10)
+            locks = hold(f'the locks {", ".join(names)}', f'bash -c {shlex.quote(TAKE)} take {" ".join(names)}', then='')
+            try:
+                if not (why := no_room(vm_mib, room_mib, files_mib)):
+                    start()
+                    return locks
+            except NoRoom as error:
+                why = str(error)
+                vm_gone()
+            except BaseException:
+                vm_gone()
+                locks.terminate()
+                raise
+            log(f'the locks go back, the memory is gone: {why}')
+            locks.terminate()
+    finally:
+        turn.terminate()
+
+
+def hold(what, command, then=" sh -c 'echo got; cat > /dev/null'"):
     """Runs `command COMMAND...` on kvmhost, which holds something for as long as its command runs: until the returned process ends."""
-    holder = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', HOST, f"{command} sh -c 'echo got; cat > /dev/null'"],
+    holder = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', HOST, command + then],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     note = threading.Timer(3, log, (f'waiting for {what} on {HOST}',))
     note.start()
@@ -424,7 +488,7 @@ def wait_for_cpus():
 
 def bazzite_boot(deployment):
     """The ostree argument and early mounts of the installed deployment, as the console's launcher makes them (scripts/core-bazzite.py)."""
-    spec = importlib.util.spec_from_file_location('core_bazzite', ROOT / 'scripts/core-bazzite.py')
+    spec = importlib.util.spec_from_file_location('core_bazzite', TREE / 'scripts/core-bazzite.py')
     bazzite = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bazzite)
     stateroot = deployment['root'].split('/deploy/')[1].split('/')[0]
@@ -456,7 +520,7 @@ def session(core, frontend, usbipd, a, parts, beside):
               'cmdline': f'loglevel=7 printk.devkmsg=on console=ttyLKL0 {ostree} zswap.enabled=0'}
     out = ROOT / 'testbed/artifacts/desktop' / f'{time.strftime("%Y%m%dT%H%M%S")}-{a.label}'
     out.mkdir(parents=True)
-    (out / 'config.json').write_text(json.dumps({**config, 'frontend_rev': a.frontend, 'core_rev': a.core, 'usbipd_rev': a.usbipd}, indent=1))
+    (out / 'config.json').write_text(json.dumps({**config, 'frontend_rev': a.frontend, 'core_rev': a.core, 'usbipd_rev': a.usbipd, 'testbed_rev': BED_REV}, indent=1))
     remote = f'{TB}/runs/session'
     vm(f'rm -rf {remote} && mkdir -p {remote} && cat > {remote}/config.json', input=json.dumps(config))
     kvm(f'{HOST_TO_VM} root@127.0.0.1 "umask 077; cat > /root/guest_key" < {STORE}/image/guest_key')
@@ -627,9 +691,9 @@ def show(verdict, out):
 def write_result(path, a, checks, evidence, broken):
     """release-check.json. A rule nobody could judge is "none"; "pass" needs every rule."""
     said = {name: 'none' if name not in checks else 'pass' if checks[name]['passed'] else 'fail' for name in RULES}
-    result = 'fail' if 'fail' in said.values() else 'none' if 'none' in said.values() else 'pass'
+    result = 'fail' if 'fail' in said.values() else 'none' if 'none' in said.values() or BED_REV == WORKING else 'pass'
     Path(path).write_text(json.dumps({
-        'format': 1, 'profile': PROFILE, 'kernel': a.core, 'frontend': a.frontend, 'usbipd': a.usbipd, 'launcher': a.launcher, 'date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'result': result,
+        'format': 1, 'profile': PROFILE, 'kernel': a.core, 'frontend': a.frontend, 'usbipd': a.usbipd, 'launcher': a.launcher, 'testbed': BED_REV, 'date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'result': result,
         'checks': said, 'seen': {name: str(c['seen']) for name, c in checks.items()} | ({'broken': broken} if broken else {}), 'evidence': [str(e) for e in evidence],
     }, indent=1) + '\n')
     print(f'\n{"NO RESULT" if result == "none" else result.upper()}: ' + (', '.join(f'{n} {v}' for n, v in said.items() if v != 'pass') or 'every rule') +
@@ -637,12 +701,32 @@ def write_result(path, a, checks, evidence, broken):
     return {'pass': 0, 'fail': 1, 'none': 2}[result]
 
 
+WORKING = 'working'
+BED_REV = os.environ.get('TB_BED', WORKING)     # the commit this copy of the check is
+
+
+def from_commit(rev):
+    """Goes on as the check of that commit: everything it reads of itself is in a copy of its own, which nobody edits."""
+    rev = git(ROOT, 'rev-parse', rev + '^{commit}')
+    copy = ROOT / f'testbed/artifacts/desktop/bed-{rev[:12]}-{os.getpid()}'
+    copy.mkdir(parents=True)
+    with subprocess.Popen(['git', '-C', str(ROOT), 'archive', rev, 'testbed', 'scripts', 'fixtures', ':!testbed/artifacts', ':!testbed/archives'], stdout=subprocess.PIPE) as archive:
+        run(['tar', '-xf', '-', '-C', str(copy)], stdin=archive.stdout)
+    if archive.returncode:
+        raise Broken(f'git archive {rev} of {ROOT}')
+    os.environ.update(TB_REPO=str(ROOT), TB_BED=rev)
+    os.execv(sys.executable, [sys.executable, str(copy / 'testbed/desktop/check.py'), *sys.argv[1:]])
+
+
 def main():
+    if BED_REV != WORKING:
+        atexit.register(shutil.rmtree, TREE, ignore_errors=True)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('action', nargs='?', choices=('run', 'judge', 'image'), default='run')
     p.add_argument('path', nargs='?', help='judge: the evidence directory')
     for repo, what in (('frontend', 'ps5_wayland'), ('core', 'lkl-freebsd'), ('usbipd', 'inneros-usbipd'), ('launcher', 'InnerOS-Launcher (only written into the result, not tested)')):
         p.add_argument(f'--{repo}', default='HEAD', help=f'commit or tag of {what}')
+    p.add_argument('--testbed', default='HEAD', metavar='REV', help="commit or tag of lkl-freebsd this check itself comes from, or 'working': the files as they are, no release result")
     p.add_argument('--only', action='append', choices=(*PARTS, 'session'), help='only this part, can be given more than once: no release result. '
                    'session: windows and desktop, with Steam')
     p.add_argument('--profile', choices=('profiled', 'release'), default='profiled', help='the build profile to check')
@@ -661,6 +745,8 @@ def main():
         if a.action == 'image':
             make_image()
             return 0
+        if BED_REV == WORKING != a.testbed:
+            from_commit(a.testbed)
         a.label = a.label or re.sub(r'[^A-Za-z0-9.-]+', '-', a.frontend) + ('' if PROFILE == 'profiled' else f'-{PROFILE}')
         for name, repo in (('frontend', FRONTEND), ('core', ROOT), ('usbipd', USBIPD), ('launcher', LAUNCHER)):
             setattr(a, name, git(repo, 'rev-parse', getattr(a, name) + '^{commit}'))
@@ -669,11 +755,14 @@ def main():
         parts = [part for part in PARTS if part in only]
         checks, evidence, broken = {}, [], ''
         pieces = core, _, frontend, usbipd = prepare(a.core, a.frontend, a.usbipd)
-        # nobody else's VM or test beside the game either; taken before this VM takes the memory that who holds build-vm may be waiting for
-        desk, others, started = lane('desk'), [lane(name) for name in ('build-vm', 'game', 'small') if 'game' in parts], time.monotonic()
-        beside = lambda: [lock.terminate() for lock in others]
+        # nobody else's VM or test beside the game either
+        locks = take(('desk', 'build-vm', 'game', 'small') if 'game' in parts else ('desk',), VM_MIB, ROOM_MIB, FILES_MIB, lambda: vm_up(VM_MIB))
+        started = time.monotonic()
+
+        def beside():
+            with contextlib.suppress(BrokenPipeError):
+                print(file=locks.stdin, flush=True)
         try:
-            vm_up(VM_MIB)
             wait_for_cpus()
             load(pieces)
             evidence.append(session(core, frontend, usbipd, a, parts, beside))
@@ -684,11 +773,9 @@ def main():
             broken = str(error)
         finally:
             if not a.keep:
-                harness('reset', timeout=300)
-                kvm(f'rm -rf /dev/shm/dgate-slot{SLOT} {STORE}/upper{SLOT}.raw')
-            beside()
-            desk.terminate()
-        print(f'the run with its VM: {(time.monotonic() - started) / 60:.1f} min')
+                vm_gone()
+            locks.terminate()
+        print(f'the run: {(time.monotonic() - started) / 60:.1f} min')
         return write_result(a.result or ROOT / f'testbed/artifacts/desktop/release-check-{a.label}.json', a, checks, evidence, broken)
     except (Broken, subprocess.TimeoutExpired) as error:
         print(f'THE CHECK DID NOT WORK (no verdict): {error}', file=sys.stderr)

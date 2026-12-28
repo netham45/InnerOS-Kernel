@@ -8,12 +8,16 @@ One short run of the real Bazzite desktop (KWin, Plasma, Steam) on our whole sta
 
 Each REV is a commit or tag of `~/ps5_wayland`, `~/lkl-freebsd`, `~/inneros/inneros-usbipd` and `~/inneros/InnerOS-Launcher`; without one it's that
 repo's HEAD. Uncommitted changes are not in it. The launcher isn't tested: its commit only goes into the result, and publishing needs it.
+The check itself is taken from one commit as well: `--testbed REV`, without it lkl-freebsd's HEAD. To try a change of the check, `--testbed working` runs the
+files as they are; that gives no release result.
 
 - The run takes about 12 minutes, building a new version before it 3 to 10 more. What was built is used again.
-- It builds the core in one of kvmhost's three build places (`build-place.sh`: 2 GiB and 4 CPUs each, once 6 GiB are free), everything else in one build VM (4 GiB, once 8 are free, `build-vm.lock`), and holds `desk.lock` only for the run, which needs 20 GiB there. It waits for all of them.
+- It builds the core in one of kvmhost's three build places (`build-place.sh`: 2 GiB and 4 CPUs each, once 6 GiB are free), everything else in one build VM (4 GiB, once 8 are free, `build-vm.lock`), and holds `desk.lock` only for the run, which needs 20 GiB there.
+- It waits for the memory first, without a lock, and then takes the locks it needs together or none of them (`take` in `check.py`). While one is busy the others stay free for short jobs. After ten minutes of that it keeps what it gets, for ten minutes at most.
 - From the game's start until the desktop's programs are back it has kvmhost to itself: builds stand still (they go on by themselves), and it holds `build-vm.lock`,
   `game.lock` and `small.lock`. `host.json` says how many CPUs others used all the same: `others_cpus` on kvmhost, `outside_cpus` on the machine around it.
-- Any other build on kvmhost goes through the same places: `ssh kvmhost /root/lanes/build make -j4 ...`.
+- Any other build on kvmhost goes through the same places: `ssh kvmhost /root/lanes/build make -j4 ...`. Core builds use ccache there (`ccache -M 10G` on kvmhost).
+- Any other test with a VM: `ssh kvmhost /root/lanes/vm game SLOT MIB COMMAND...` (`vm-place.sh`; or `small`). It waits for memory without holding the lock, and shuts the VM down before it lets go of the lock.
 - At the end it writes `testbed/artifacts/desktop/release-check-LABEL.json`, or the file `--result` names.
 - Only once, on a kvmhost that has no Bazzite disk yet: `testbed/desktop/check.py image` (about 35 minutes).
 

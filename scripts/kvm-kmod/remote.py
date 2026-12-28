@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime
 import fcntl
 import json
@@ -511,6 +512,24 @@ def require_memory(mem_mib):
                            f"not yet faulted in by other klkl VMs - {MEM_HEADROOM_MIB} MiB headroom = {free} MiB{where}")
 
 
+def require_room(mem_mib, beside_mib, free_mib):
+    """What start() will ask, before this slot's VM exists: refuses while its VM would not fit.  A VM that this slot still has makes room for the new one, so its memory counts as free.
+    beside_mib: what the caller itself will have taken by then; free_mib: how much must be available in all."""
+    require_vm_budget(mem_mib)
+    available = available_memory_mib()
+    old = recorded_qemu()
+    if old is not None:
+        with contextlib.suppress(OSError):              # it may end meanwhile
+            with open(f"/proc/{old[0]}/statm") as stream:
+                available += int(stream.read().split()[1]) * (os.sysconf("SC_PAGE_SIZE") // 1024) // 1024
+    needed = free_mib
+    if mem_mib > DEFAULT_MEM_MIB:
+        needed = max(needed, mem_mib + beside_mib + MEM_HEADROOM_MIB + unfaulted_vm_memory_mib())
+    if available < needed:
+        raise RuntimeError(f"insufficient free memory for a {mem_mib} MiB VM: {available} of {needed} MiB available")
+    return available
+
+
 def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAULT_SMP, base_image=None, data_disk=(), usb_stick=None, scratch_disk=()):
     cpu_model = validate_cpu_model(cpu_model)
     mem_mib = validate_mem_mib(mem_mib)
@@ -787,6 +806,10 @@ def run(command, timeout):
 
 def main():
     action = REQUEST["action"]
+    if action == "room":                                # only looks: it waits for nobody and is not recorded
+        available = require_room(validate_mem_mib(REQUEST["mem_mib"]), REQUEST["beside_mib"], REQUEST["free_mib"])
+        print(json.dumps({"command": "room", "slot": SLOT, "exit_status": 0, "available_mib": available}), flush=True)
+        return 0
     lock = (DIRECTORY / "lock").open("a")
     lock_acquired = acquire_slot_lock(lock, action)
     timeout = REQUEST.get("timeout", 300)
