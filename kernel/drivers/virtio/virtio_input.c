@@ -26,8 +26,7 @@ struct virtio_input {
 	bool                       ready;
 	bool                       managed_pad;
 	u16                        generation;
-	struct virtio_input_event  *lifecycle;	/* the work item has the event queue, from this event on */
-	struct work_struct         lifecycle_work;
+	struct work_struct         events_work;
 };
 
 static void virtinput_queue_evtbuf(struct virtio_input *vi,
@@ -42,69 +41,58 @@ static void virtinput_queue_evtbuf(struct virtio_input *vi,
 static void virtinput_pad_lifecycle(struct virtio_input *vi, u16 generation,
                                      bool online);
 
-static struct virtio_input_event *virtinput_next_event(struct virtio_input *vi)
-{
-	struct virtio_input_event *event;
-	unsigned int len;
-
-	while ((event = virtqueue_get_buf(vi->evt, &len)) && len != sizeof(*event))
-		virtinput_queue_evtbuf(vi, event);
-	return event;
-}
-
-/*
- * Input is delivered on the interrupt, a pad's too: a work item would wait for
- * whatever else runs on this CPU's shared worker, GPU replies among it. Only a
- * pad's registration and removal can sleep. That event is left to the work item,
- * which has the queue until it is empty, so no input overtakes it.
- */
-static void virtinput_run_events(struct virtio_input *vi, bool in_work)
+static void virtinput_run_events(struct virtio_input *vi)
 {
 	struct virtio_input_event *event;
 	unsigned long flags;
+	unsigned int len;
 
 	spin_lock_irqsave(&vi->lock, flags);
-	if (!vi->ready || (vi->lifecycle && !in_work))
-		goto unlock;
-	event = in_work ? vi->lifecycle : virtinput_next_event(vi);
-	while (event) {
-		u16 type = le16_to_cpu(event->type);
-		u16 code = le16_to_cpu(event->code);
-		s32 value = le32_to_cpu(event->value);
-		bool lifecycle = vi->managed_pad && type == VIRTINPUT_PAD_LIFECYCLE;
-
-		if (lifecycle && !in_work) {
-			vi->lifecycle = event;
-			schedule_work(&vi->lifecycle_work);
-			break;
-		}
+	while (vi->ready && (event = virtqueue_get_buf(vi->evt, &len))) {
 		spin_unlock_irqrestore(&vi->lock, flags);
-		if (lifecycle)
-			virtinput_pad_lifecycle(vi, code, value != 0);
-		else if (vi->idev)
-			input_event(vi->idev, type, code, value);
+		if (len == sizeof(*event)) {
+			u16 type = le16_to_cpu(event->type);
+			u16 code = le16_to_cpu(event->code);
+			s32 value = le32_to_cpu(event->value);
+
+			if (vi->managed_pad && type == VIRTINPUT_PAD_LIFECYCLE)
+				virtinput_pad_lifecycle(vi, code, value != 0);
+			else if (vi->idev)
+				input_event(vi->idev, type, code, value);
+		}
 		spin_lock_irqsave(&vi->lock, flags);
-		if (!vi->ready)
-			goto unlock;
-		virtinput_queue_evtbuf(vi, event);
-		event = virtinput_next_event(vi);
+		if (vi->ready)
+			virtinput_queue_evtbuf(vi, event);
 	}
-	if (in_work)
-		vi->lifecycle = NULL;
-	virtqueue_kick(vi->evt);
-unlock:
+	if (vi->ready)
+		virtqueue_kick(vi->evt);
 	spin_unlock_irqrestore(&vi->lock, flags);
 }
 
-static void virtinput_lifecycle_work(struct work_struct *work)
+static void virtinput_events_work(struct work_struct *work)
 {
-	virtinput_run_events(container_of(work, struct virtio_input,
-					  lifecycle_work), true);
+	struct virtio_input *vi = container_of(work, struct virtio_input,
+					       events_work);
+
+	virtinput_run_events(vi);
 }
 
 static void virtinput_recv_events(struct virtqueue *vq)
 {
-	virtinput_run_events(vq->vdev->priv, false);
+	struct virtio_input *vi = vq->vdev->priv;
+	unsigned long flags;
+
+	if (!vi->managed_pad) {
+		virtinput_run_events(vi);
+		return;
+	}
+
+	/* Device registration can sleep. Handle the pad event FIFO on one
+	 * worker so no input can overtake a registration or removal. */
+	spin_lock_irqsave(&vi->lock, flags);
+	if (vi->ready)
+		schedule_work(&vi->events_work);
+	spin_unlock_irqrestore(&vi->lock, flags);
 }
 
 /*
@@ -414,9 +402,7 @@ static void virtinput_stop_events(struct virtio_input *vi)
 	spin_lock_irqsave(&vi->lock, flags);
 	vi->ready = false;
 	spin_unlock_irqrestore(&vi->lock, flags);
-	virtio_synchronize_cbs(vi->vdev);
-	cancel_work_sync(&vi->lifecycle_work);
-	vi->lifecycle = NULL;
+	cancel_work_sync(&vi->events_work);
 }
 
 static int virtinput_probe(struct virtio_device *vdev)
@@ -434,7 +420,7 @@ static int virtinput_probe(struct virtio_device *vdev)
 	vdev->priv = vi;
 	vi->vdev = vdev;
 	spin_lock_init(&vi->lock);
-	INIT_WORK(&vi->lifecycle_work, virtinput_lifecycle_work);
+	INIT_WORK(&vi->events_work, virtinput_events_work);
 	vi->managed_pad = virtinput_cfg_select(vi, VIRTINPUT_CFG_LKL_PAD, 0) == 1;
 
 	err = virtinput_init_vqs(vi);

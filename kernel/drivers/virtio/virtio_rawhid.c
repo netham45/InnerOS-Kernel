@@ -5,11 +5,9 @@
  * and hidraw speak its protocol.  Input reports go to hid_input_report, output and SET_REPORT requests to the host; GET_REPORT is not
  * supported (-EIO).
  *
- * The event queue is handled in order.  Input reports are delivered on the interrupt: a work item would wait for whatever else runs on this
- * CPU's shared worker.  PLUG and UNPLUG can sleep and are left to a work item, which has the queue until it is empty.  hid_add_device runs on
- * the slot's own work item, so the inputs a driver waits for during its probe (hid-nintendo's handshake) still flow.  A slot's generation,
- * taken from the PLUG / UNPLUG message, is stamped on every output; the host drops outputs of a generation that is no longer plugged, and
- * inputs of another generation are ignored here.
+ * The event queue is handled in order on one work item.  hid_add_device runs on the slot's own work item, so the inputs a driver waits for
+ * during its probe (hid-nintendo's handshake) still flow.  A slot's generation, taken from the PLUG / UNPLUG message, is stamped on every
+ * output; the host drops outputs of a generation that is no longer plugged, and inputs of another generation are ignored here.
  */
 #include <linux/module.h>
 #include <linux/virtio.h>
@@ -73,9 +71,7 @@ struct virtio_rawhid {
 	struct virtqueue *evt, *out;
 	spinlock_t lock;		/* ready, the virtqueues */
 	bool ready;
-	struct rawhid_msg *lifecycle;	/* the work item has the event queue, from this PLUG / UNPLUG on ... */
-	unsigned int lifecycle_len;	/* ... of so many bytes */
-	struct work_struct lifecycle_work;
+	struct work_struct events_work;
 	struct rawhid_msg *evts;
 	unsigned int nevts;
 	struct rawhid_slot slot[RAWHID_SLOTS];
@@ -91,7 +87,7 @@ static void rawhid_queue_evtbuf(struct virtio_rawhid *vr, struct rawhid_msg *msg
 	virtqueue_add_inbuf(vr->evt, sg, 1, msg, GFP_ATOMIC);
 }
 
-/* ---- slots (lifecycle work) ---------------------------------------------------------------------------------------- */
+/* ---- slots (events work) ------------------------------------------------------------------------------------------- */
 
 static void rawhid_add_work(struct work_struct *work)
 {
@@ -183,52 +179,35 @@ static void rawhid_handle(struct virtio_rawhid *vr, struct rawhid_msg *msg, unsi
 	}
 }
 
-static void rawhid_run_events(struct virtio_rawhid *vr, bool in_work)
+static void rawhid_events_work(struct work_struct *work)
 {
+	struct virtio_rawhid *vr = container_of(work, struct virtio_rawhid, events_work);
 	struct rawhid_msg *msg;
 	unsigned long flags;
 	unsigned int len;
 
 	spin_lock_irqsave(&vr->lock, flags);
-	if (!vr->ready || (vr->lifecycle && !in_work))
-		goto unlock;
-	if (in_work) {
-		msg = vr->lifecycle;
-		len = vr->lifecycle_len;
-	} else {
-		msg = virtqueue_get_buf(vr->evt, &len);
-	}
-	while (msg) {
-		len = min_t(unsigned int, len, sizeof(*msg));
-		if (!in_work && len >= sizeof(msg->hdr) && msg->hdr.type != RAWHID_MSG_INPUT) {
-			vr->lifecycle = msg;
-			vr->lifecycle_len = len;
-			schedule_work(&vr->lifecycle_work);
-			break;
-		}
+	while (vr->ready && (msg = virtqueue_get_buf(vr->evt, &len))) {
 		spin_unlock_irqrestore(&vr->lock, flags);
-		rawhid_handle(vr, msg, len);
+		rawhid_handle(vr, msg, min_t(unsigned int, len, sizeof(*msg)));
 		spin_lock_irqsave(&vr->lock, flags);
-		if (!vr->ready)
-			goto unlock;
-		rawhid_queue_evtbuf(vr, msg);
-		msg = virtqueue_get_buf(vr->evt, &len);
+		if (vr->ready)
+			rawhid_queue_evtbuf(vr, msg);
 	}
-	if (in_work)
-		vr->lifecycle = NULL;
-	virtqueue_kick(vr->evt);
-unlock:
+	if (vr->ready)
+		virtqueue_kick(vr->evt);
 	spin_unlock_irqrestore(&vr->lock, flags);
-}
-
-static void rawhid_lifecycle_work(struct work_struct *work)
-{
-	rawhid_run_events(container_of(work, struct virtio_rawhid, lifecycle_work), true);
 }
 
 static void rawhid_recv_events(struct virtqueue *vq)
 {
-	rawhid_run_events(vq->vdev->priv, false);
+	struct virtio_rawhid *vr = vq->vdev->priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vr->lock, flags);
+	if (vr->ready)
+		schedule_work(&vr->events_work);
+	spin_unlock_irqrestore(&vr->lock, flags);
 }
 
 /* ---- outputs ----------------------------------------------------------------------------------------------------------------- */
@@ -355,9 +334,7 @@ static void rawhid_stop_events(struct virtio_rawhid *vr)
 	spin_lock_irqsave(&vr->lock, flags);
 	vr->ready = false;
 	spin_unlock_irqrestore(&vr->lock, flags);
-	virtio_synchronize_cbs(vr->vdev);
-	cancel_work_sync(&vr->lifecycle_work);
-	vr->lifecycle = NULL;
+	cancel_work_sync(&vr->events_work);
 }
 
 static int rawhid_probe(struct virtio_device *vdev)
@@ -380,7 +357,7 @@ static int rawhid_probe(struct virtio_device *vdev)
 	vdev->priv = vr;
 	vr->vdev = vdev;
 	spin_lock_init(&vr->lock);
-	INIT_WORK(&vr->lifecycle_work, rawhid_lifecycle_work);
+	INIT_WORK(&vr->events_work, rawhid_events_work);
 	for (i = 0; i < RAWHID_SLOTS; i++) {
 		vr->slot[i].vr = vr;
 		vr->slot[i].index = i;

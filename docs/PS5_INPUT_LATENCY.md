@@ -58,16 +58,3 @@ compositor-bound residue waiting for the loop (a stalled loop shows here and no 
   starve games and was not designed or measured here.  If `wake` / `post` / `irq.ack.input` stay flat under load and the lag remains, this is the stage left.
 * The core's lkl-irq pumps and vCPU token hand-off (measured fine above).
 * The compositor-bound keyboard path (native windows): still through the loop; the guest's does not need it.
-
-## 6. A controller under Wine: reports that queue without a limit
-
-A game under Proton gets a controller through SDL in Wine's driver process (`winedevice.exe`): every axis that moved is a report of its own, and each one goes through that process and wineserver to
-the game, about 17 waits. Two moving sticks are up to 1000 reports a second. Reports that come faster than they are worked off are queued without a limit, so with every CPU busy the game sees the
-controller seconds late, while the event itself reaches evdev in time. A mouse has no such queue.
-
-* **`kernel/drivers/input/evdev.c` (`wine_sticks`)**: that process gets the sticks only as fast as it works them off. Until it is done with what it read last, new stick positions replace the unread
-  ones, for at most 50 ms. Buttons, the d-pad and the triggers are never held or merged. Only a reader named `winedevice.exe` that never waits for input is treated so; every other program reads as
-  before. The threads that carry a controller's report (that process, wineserver, and the thread XInput or DirectInput has in the game) run at the lowest Linux real-time priority, like KWin.
-  Off at run time, for Wine started afterwards: `echo 0 > /sys/module/evdev/parameters/wine_sticks`.
-* **`virtio_input.c`, `virtio_rawhid.c`**: a controller's events reach evdev on the interrupt, as a mouse's always did, and no longer through the CPU's shared worker. Only plugging in and out does.
-* Tests: `scripts/core-pad-lag.py` (to evdev and a program, beside a usbipd mouse), `scripts/core-wine-pad.py` (to XInput under Proton's Wine).
