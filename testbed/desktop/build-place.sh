@@ -1,6 +1,6 @@
 #!/bin/bash
 # build-place.sh COMMAND...: runs a build in one of kvmhost's three build places (/root/lanes/build.lock, build.2.lock, build.3.lock), as soon as
-# one is empty and 6 GiB are free.  It gets 2 GiB, four CPUs (use 4 jobs), and only CPU time that no session wants.
+# one is empty and 6 GiB are free, first come first served.  It gets 2 GiB, four CPUs (use 4 jobs), and only CPU time that no session wants.
 # A core build takes what an earlier one compiled from ccache, wherever its sources are.
 # Installed on kvmhost as /root/lanes/build.
 export CORE_COMPILER_CACHE=${CORE_COMPILER_CACHE-ccache} CCACHE_BASEDIR=${CCACHE_BASEDIR-/root} CCACHE_NOHASHDIR=${CCACHE_NOHASHDIR-true}
@@ -13,7 +13,10 @@ place() {
         sleep 2
     done
 }
+exec 7>> /root/lanes/build.turn.lock
+flock 7
 place
+exec 7>&-
 # one at a time looks at the free memory, and gives the one before it time to take its share
 exec 8>> /root/lanes/build.memory.lock
 flock 8
