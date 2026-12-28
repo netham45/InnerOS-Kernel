@@ -5,7 +5,8 @@
  *  - the block cache: 64 KiB blocks of the part files, hashed, least recently used.  Sub-block reads are served from it (one host read of the whole block, which costs what
  *    4 KiB costs), a second read of a block that is being read waits for the first, partial writes assemble in it, and no payload is copied under its lock.
  *  - the gate: every host call of the disk takes a ticket first.  At most BLKC_READ_BLOCKS 64 KiB blocks of reads are in flight (read-backs, error probes and the blocks
- *    Sony reads ahead included), at most BLKC_WRITE_BLOCKS blocks of writes and fsyncs, and at most one call that loads a block map Sony does not hold.  A call still
+ *    Sony reads ahead included), at most BLKC_WRITE_BLOCKS blocks of writes and fsyncs (an fsync
+ *    goes first and may go one write call beyond), and at most one call that loads a block map Sony does not hold.  A call still
  *    running after BLKC_AGE_NS gives its share back (at most BLKC_SLOW_CALLS of them at once), so a few stuck calls never stop the rest.  innerhostfs has a gate of its
  *    own (lkl_blk_gate.h).
  *
@@ -277,6 +278,7 @@ struct blkc_ticket {
     u8 miss;                            /* holds the gate's map slot */
     u8 turn;                            /* holds blkc_map_turn */
     u8 map;                             /* a write's map load (no blocks) */
+    u8 sync;                            /* an fsync: first in line, up to one write call beyond the budget */
     u8 aged;                            /* ran past BLKC_AGE_NS: its share is given back */
 };
 _Static_assert(sizeof(struct blkc_ticket) <= sizeof(struct dev_blk_wtoken), "dev_blk_wtoken too small");
@@ -419,7 +421,7 @@ blkc_grant(struct blkc_gate *g, u32 **wake, u32 max)
     if (dev_blk_file_test_no_cap)
         rlimit = wlimit = 1u << 20;
 #endif
-    while ((t = g->wq) != NULL && n < max && g->wblocks + t->cost <= wlimit) {
+    while ((t = g->wq) != NULL && n < max && g->wblocks + t->cost <= wlimit + (t->sync ? BLKC_WRITE_CALL_BLOCKS : 0)) {
         g->wq = t->next;
         blkc_start(t, now);
         wake[n++] = &t->granted;
@@ -575,6 +577,20 @@ blkc_write_begin(struct blkc_ticket *t, struct blkc_gate *g, int urgent, u32 blo
     lkl_host_hlock_lock(g->lock);
     t->t0 = lkl_mw_now();
     blkc_queue(&g->wq, t);
+    blkc_wait_grant(t);
+}
+
+/* An fsync.  A program waits for it, and a sync makes one after another, one for each part file with new blocks.  In its turn each of them would wait for the long writes of a
+ * download or a copy in line before it. */
+static void
+blkc_sync_begin(struct blkc_ticket *t, struct blkc_gate *g)
+{
+    blkc_write_init(t, g, 1, 1);
+    t->sync = 1;
+    lkl_host_hlock_lock(g->lock);
+    t->t0 = lkl_mw_now();
+    t->next = g->wq;
+    g->wq = t;
     blkc_wait_grant(t);
 }
 

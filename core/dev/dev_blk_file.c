@@ -721,7 +721,7 @@ file_sync_part(struct file_ctx *c, u32 part, u64 cover)
             return 0;
         }
     }
-    blkc_write_begin(&tk, &c->gate, 1, 1);
+    blkc_sync_begin(&tk, &c->gate);
     blkc_part_busy(&c->gate, p, 1);
     gen = __atomic_load_n(&p->wgen, __ATOMIC_SEQ_CST);
     dgen = __atomic_load_n(&c->wgen, __ATOMIC_SEQ_CST);
