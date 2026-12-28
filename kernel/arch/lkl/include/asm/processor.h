@@ -90,9 +90,6 @@ struct thread_struct {
 	struct lkl_debugregs debugregs;
 	u64 fs_base;
 	u64 gs_base;
-	u64 wine_read_pos;	/* this thread's last pread(): its file offset and what it returned, until reported to wineserver; asm/wine_post.h */
-	u32 wine_read_len;
-	void __user *wine_request;	/* where the report was written from: its answer is not waited for */
 	u16 fs_sel, gs_sel;	/* Linux-visible selectors (0 = base-driven; 0x63 / 0x6b / 0x73 = TLS slot 0 / 1 / 2), see struct lkl_ext_user_regs */
 	u16 fs_nat, gs_nat;	/* the native selectors last handed to the register image for them (a different one in the next image is the program's own load) */
 	u8 fs_hint, gs_hint;	/* 1 + the TLS slot last loaded into %fs / %gs by the program (0 = none): set_thread_area maps a native index to it when the register has since been reloaded (stock Wine zeroes %fs after reading it) */
