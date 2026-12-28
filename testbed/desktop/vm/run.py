@@ -657,7 +657,7 @@ def power_off():
     row('power_off', alive and not bad, '; '.join(bad) or f'Linux was off after {off} s, everything stopped in {took} s' + ('' if alive else ', but the compositor was gone before'))
 
 
-# the compositor's heap when it crashed (common/bigheap, gpu-server/core/gpud_guest.c, compositor's alloc_site.c)
+# the compositor's heap when it crashed; last, for lldb stops at the first name an older version doesn't have (common/bigheap, gpu-server/core/gpud_guest.c, compositor's alloc_site.c)
 HEAP = ('arena_present', 'arena_busy', 'arena_used', 'arena_wanted', 'arena_demand', 'mapped_bytes', 'arena_given_at', *(f'heaps[{n}].st_{what}' for n in range(3) for what in ('mapped', 'live')),
         'slabs[0].span_bytes', 'slabs[1].span_bytes')
 
@@ -775,7 +775,7 @@ def main():
             sh([CTL, 'halt'], timeout=300)
             sh(['kldunload', 'lkl_loader'], timeout=120)
             for core in TOP.glob('**/*.core'):              # the compositor crashed: where, in every thread
-                bt = sh(['lldb', '-b', '-c', str(core), *(word for name in HEAP for word in ('-o', f'p {name}')), '-o', 'bt', '-o', 'thread backtrace all', str(drive.FRONTEND / 'compositor')], timeout=300)
+                bt = sh(['lldb', '-b', '-c', str(core), '-o', 'bt', '-o', 'thread backtrace all', *(word for name in HEAP for word in ('-o', f'p {name}')), str(drive.FRONTEND / 'compositor')], timeout=300)
                 (TOP / 'compositor-backtrace.txt').write_text(bt.stdout + bt.stderr)
             (TOP / 'vm-kernel.txt').write_text(sh(['dmesg']).stdout[-20000:])
             outcome['seconds'] = round(time.time() - outcome['started'], 1)
