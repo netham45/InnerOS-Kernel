@@ -133,9 +133,18 @@ static void __end_swap_bio_write(struct bio *bio)
 	folio_end_writeback(folio);
 }
 
+/* InnerOS: pages on their way to a swap device that is not memory.  A swap file on a network does not count: its writes may never end. */
+static atomic_t swap_writes = ATOMIC_INIT(0);
+
+bool swap_writes_under_way(void)
+{
+	return atomic_read(&swap_writes);
+}
+
 static void end_swap_bio_write(struct bio *bio)
 {
 	__end_swap_bio_write(bio);
+	atomic_dec(&swap_writes);
 	bio_put(bio);
 }
 
@@ -538,6 +547,7 @@ static void swap_writepage_bdev_async(struct folio *folio,
 
 	bio_associate_blkg_from_page(bio, folio);
 	count_swpout_vm_event(folio);
+	atomic_inc(&swap_writes);
 	folio_start_writeback(folio);
 	folio_unlock(folio);
 	LKL_PF_SWAP_BIO(MEM_SWAP_WRITE, folio, bio, submit_bio(bio));

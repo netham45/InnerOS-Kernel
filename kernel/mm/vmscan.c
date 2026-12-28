@@ -5877,8 +5877,11 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 
 #endif /* CONFIG_LRU_GEN */
 
+static bool allow_direct_reclaim(pg_data_t *pgdat);
+
 static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
+	pg_data_t *pgdat = lruvec_pgdat(lruvec);
 	unsigned long nr[NR_LRU_LISTS];
 	unsigned long targets[NR_LRU_LISTS];
 	unsigned long nr_to_scan;
@@ -5929,6 +5932,10 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 							    lruvec, sc);
 			}
 		}
+
+		/* InnerOS: those who wait for the reserve go on as soon as it is there, not when kswapd is through with all it wants: that took up to 2.7 s in a busy VM */
+		if (waitqueue_active(&pgdat->pfmemalloc_wait) && allow_direct_reclaim(pgdat))
+			wake_up_all(&pgdat->pfmemalloc_wait);
 
 		cond_resched();
 

@@ -23,6 +23,7 @@ int swap_writepage(struct page *page, struct writeback_control *wbc);
 void __swap_writepage(struct folio *folio, struct writeback_control *wbc);
 
 /* InnerOS: linux/mm/page_io.c and swapfile.c */
+bool swap_writes_under_way(void);
 bool is_folio_zero_filled(struct folio *folio);
 void get_zero_swap_page(struct folio *folio, swp_entry_t *entry);
 
@@ -128,6 +129,11 @@ static inline struct address_space *swap_address_space(swp_entry_t entry)
 static inline pgoff_t swap_cache_index(swp_entry_t entry)
 {
 	return 0;
+}
+
+static inline bool swap_writes_under_way(void)
+{
+	return false;
 }
 
 static inline void show_swap_cache_info(void)

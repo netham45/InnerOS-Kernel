@@ -99,6 +99,7 @@ neither is safe without a console experiment (`docs/PS5_SWAP_RE.md`).  Sony's ow
 | a swap disk writes on one queue of 64 requests and reads on the others: a read never waits for a write's tag | `kernel/drivers/block/virtio_blk.c` | on | |
 | a page fault without a free page reclaims with no lock held | `kernel/mm/memory.c` `vmf_make_room` | on | |
 | a thread that sent pages to the swap disk waits for those instead of sending more | `kernel/mm/vmscan.c` `wait_for_swap_out` | on | |
+| no program is killed while swap has room: memory being swapped out, and compressed memory going on to the disk, is waited for | `kernel/mm/page_alloc.c` `should_reclaim_retry`, `zram_drv.c` `zram_wb_oom` | on | |
 | a page fault waits only for an invalidation of its own address | `kernel/arch/lkl/kernel/ext_user/inval_ranges.h` | on | |
 | test-only host read latency model | `core/dev/dev_blk_file.c` (core-test blob) | off | `blk_read_delay_us=` ... |
 | swap-in probe and driver | `fixtures/blk_probe.c swapin`, `scripts/core-swapin.py` | | |
