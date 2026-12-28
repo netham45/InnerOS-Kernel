@@ -54,18 +54,26 @@ J
 n=dg$RANDOM; q=$(command -v qdbus6 || command -v qdbus-qt6 || command -v qdbus)
 $q org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript /tmp/dg-windows.js $n; $q org.kde.KWin /Scripting org.kde.kwin.Scripting.start; sleep 1; $q org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript $n'''
 
-# The names of all windows on the X server. The desktop starts Steam by itself, and its window comes a minute later in front of whatever is there.
-NAMES = r'''import ctypes as C
-x = C.CDLL('libX11.so.6'); W = C.c_ulong; P = C.c_void_p
-x.XOpenDisplay.restype = P; x.XDefaultRootWindow.restype = W; x.XDefaultRootWindow.argtypes = [P]
-x.XQueryTree.argtypes = [P, W, C.POINTER(W), C.POINTER(W), C.POINTER(C.POINTER(W)), C.POINTER(C.c_uint)]; x.XFetchName.argtypes = [P, W, C.POINTER(C.c_char_p)]
-quiet = C.CFUNCTYPE(C.c_int, P, P)(lambda a, b: 0); x.XSetErrorHandler(quiet)          # a window may go while it is looked at
+# Class, title and size of each window that shows on the X server.
+SHOWN = r'''import ctypes as C
+x = C.CDLL('libX11.so.6'); W, P, L, I = C.c_ulong, C.c_void_p, C.c_long, C.c_int
+class Attributes(C.Structure):
+    _fields_ = [('x', I), ('y', I), ('width', I), ('height', I), ('border', I), ('depth', I), ('visual', P), ('root', W), ('kind', I), ('bit', I), ('win', I), ('store', I),
+                ('planes', W), ('pixel', W), ('under', I), ('map', W), ('installed', I), ('state', I), ('all', L), ('yours', L), ('no', L), ('redirect', I), ('screen', P)]
+x.XOpenDisplay.restype = P; x.XDefaultRootWindow.restype = W; x.XDefaultRootWindow.argtypes = [P]; x.XInternAtom.restype = W; x.XInternAtom.argtypes = [P, C.c_char_p, I]
+x.XQueryTree.argtypes = [P, W, C.POINTER(W), C.POINTER(W), C.POINTER(C.POINTER(W)), C.POINTER(C.c_uint)]; x.XGetWindowAttributes.argtypes = [P, W, C.POINTER(Attributes)]
+x.XGetWindowProperty.argtypes = [P, W, W, L, L, I, W, C.POINTER(W), C.POINTER(I), C.POINTER(W), C.POINTER(W), C.POINTER(C.POINTER(C.c_ubyte))]
+quiet = C.CFUNCTYPE(I, P, P)(lambda a, b: 0); x.XSetErrorHandler(quiet)          # a window may go while it is looked at
 d = x.XOpenDisplay(None)
+def text(w, name):
+    t, f, n, left, p = W(), I(), W(), W(), C.POINTER(C.c_ubyte)()
+    x.XGetWindowProperty(d, w, x.XInternAtom(d, name, 0), 0, 64, 0, 0, C.byref(t), C.byref(f), C.byref(n), C.byref(left), C.byref(p))
+    return bytes(p[:n.value]).replace(b'\0', b' ').decode(errors='replace') if p and f.value == 8 else ''
 def walk(w):
-    name, a, b, c, n = C.c_char_p(), W(), W(), C.POINTER(W)(), C.c_uint()
-    if x.XFetchName(d, w, C.byref(name)) and name.value:
-        print(name.value.decode(errors='replace'))
-    if x.XQueryTree(d, w, C.byref(a), C.byref(b), C.byref(c), C.byref(n)):
+    a, b, e, c, n = Attributes(), W(), W(), C.POINTER(W)(), C.c_uint()
+    if x.XGetWindowAttributes(d, w, C.byref(a)) and a.state == 2 and text(w, b'WM_CLASS'):
+        print(text(w, b'WM_CLASS'), '|', text(w, b'_NET_WM_NAME') or text(w, b'WM_NAME'), '|', a.width, a.height)
+    if x.XQueryTree(d, w, C.byref(b), C.byref(e), C.byref(c), C.byref(n)):
         for i in range(n.value):
             walk(c[i])
 walk(x.XDefaultRootWindow(d))
@@ -73,14 +81,16 @@ walk(x.XDefaultRootWindow(d))
 
 
 def steam_is_up(seconds=150):
-    """Waits for Steam's sign-in window. Over a game that already runs, it makes the desktop draw the whole screen again: no frame goes to the display itself."""
-    subprocess.run([*SSH, 'cat > /tmp/dg-names.py'], input=NAMES.encode(), timeout=30, check=True)
-    end = time.monotonic() + seconds
+    """Waits for the window Steam shows once it runs: the desktop starts Steam by itself, and that window comes a minute later in front of whatever is there.
+    Over a game it makes the desktop draw the whole screen again: no frame goes to the display itself."""
+    subprocess.run([*SSH, 'cat > /tmp/dg-shown.py'], input=SHOWN.encode(), timeout=30, check=True)
+    end, shown = time.monotonic() + seconds, ''
     while time.monotonic() < end:
-        if 'Sign in to Steam' in (guest('python3 /tmp/dg-names.py', 30) or ''):
+        shown = guest('python3 /tmp/dg-shown.py 2>&1', 30) or ''
+        if any('steamwebhelper' in line and int(line.split()[-2]) >= 400 for line in shown.splitlines() if line[-1:].isdigit()):
             return True
         time.sleep(1)
-    print(json.dumps({'steam': f'no window after {seconds} s'}), flush=True)
+    print(f'no window of Steam after {seconds} s; there are: {shown.splitlines()}', flush=True)
     return False
 
 
