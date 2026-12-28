@@ -657,7 +657,7 @@ struct vused { uint16_t flags, idx; struct vused_elem ring[]; };
 
 struct drv {
     uintptr_t base; int irq; int size;
-    struct { struct vdesc *desc; struct vavail *avail; struct vused *used; uint16_t num, next_desc, avail_idx; } q[3];
+    struct { struct vdesc *desc; struct vavail *avail; struct vused *used; uint16_t num, next_desc, avail_idx; } q[8];
     uint32_t id;
 };
 
@@ -3774,6 +3774,7 @@ int main(void)
     t_call_areas_wait_not_fail();
 #ifdef WB_TESTS
 #endif
+    t_oldest_parked_write_is_admitted();
     t_stripe_1m_blocks_share_a_call();
     t_stripe_1m_flush_splits_calls();
     t_stripe_64k_same_part_adjacent();

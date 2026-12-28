@@ -15,7 +15,7 @@ struct sb {
     uint64_t part_bytes;
 };
 
-static void sb_open(struct sb *s, uint64_t set_bytes, uint32_t stripe)
+static void sb_open_queues(struct sb *s, uint64_t set_bytes, uint32_t stripe, int queues)
 {
     lkl_s32 fds[SB_PARTS];
     struct lkl_boot_stripe_set set = { .size = set_bytes, .part_count = SB_PARTS, .stripe_bytes = stripe, .fds = fds };
@@ -37,11 +37,16 @@ static void sb_open(struct sb *s, uint64_t set_bytes, uint32_t stripe)
         memcpy(path, "/tmp/lkl-stripe-batch-XXXXXX", sizeof(path));
     }
     CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, (lkl_u32)queues, &id), 0);
     g_drv_decline = 0;                                              /* negotiate FUA: the order test sends a FUA write */
-    drv_probe(&s->d, 0, 1, 1024);
+    drv_probe(&s->d, 0, queues, 1024);
     g_drv_decline = T_DECLINE_VENDOR;
     g_booted = 1;
+}
+
+static void sb_open(struct sb *s, uint64_t set_bytes, uint32_t stripe)
+{
+    sb_open_queues(s, set_bytes, stripe, 1);
 }
 
 static void sb_close(struct sb *s)
@@ -274,5 +279,45 @@ static void t_stripe_call_shape_bench(unsigned mib)
                    atomic_load(&g_max_write_iovs));
         }
         sb_close(&s);
+    }
+}
+
+/* Eight queues.  The oldest write that waits for admission lies ahead of younger ones in the same part file: those may not use up what it needs to be admitted, or none of them
+ * ever runs. */
+static void t_oldest_parked_write_is_admitted(void)
+{
+    enum { NQ = 8, HELD = 6 };
+    struct sb s;
+    struct blkreq held[HELD], oldest, young[NQ - 1];
+    void *bb[2];
+    uint32_t bl[2] = { 1u << 20, 262144 };
+
+    sb_open_queues(&s, 512u << 20, 1u << 20, NQ);
+    bb[0] = bb[1] = arena_alloc(1u << 20);
+    memset(bb[0], 0x33, 1u << 20);
+    atomic_store(&g_write_gate_off, -2);
+    for (int i = 0; i < HELD; i++)                                  /* they take the admission budget, in other part files */
+        held[i] = blk_submit_q(&s.d, NQ - 1, 1, (uint64_t)(256 + 8 * i + 2 + i % 5) * 2048, 2, bb, bl, 0);
+    drv_notify(&s.d, NQ - 1);
+    wait_gate(1);
+    oldest = blk_submit_q(&s.d, NQ - 1, 1, 0, 2, bb, bl, 0);
+    drv_notify(&s.d, NQ - 1);
+    for (int i = 0; i < NQ - 1; i++) {
+        young[i] = blk_submit_q(&s.d, i, 1, (uint64_t)(8 * (i + 1)) * 2048, 1, bb, bl, 0);
+        drv_notify(&s.d, i);
+    }
+    usleep(20000);
+    atomic_store(&g_write_gate_off, -1);
+    for (int i = 0; i < 12000 && *oldest.status == 0xaa; i++)
+        usleep(1000);
+    CHECK_EQ(*oldest.status, 0);
+    if (*oldest.status == 0) {
+        sb_wait(held, HELD);
+        sb_wait(young, NQ - 1);
+        sb_close(&s);
+    } else {
+        printf("the disk has stopped for good\n");
+        fflush(stdout);
+        _exit(1);
     }
 }

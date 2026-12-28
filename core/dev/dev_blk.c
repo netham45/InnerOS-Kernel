@@ -739,22 +739,44 @@ blk_admit(struct dev_blk *b, struct blk_job *j)
             blk_part_ready(b, j->part_link[i].part);
 }
 
-/* An admitted younger write cannot run past an older parked overlapping one.
- * If the younger write consumes the last credit the older head needs, neither
- * can ever run. Walk issue order, not per-vq heads: a parked predecessor may
- * itself be behind another head on its virtqueue. */
+/* Under b->lock: does `w` write to a part file that `j` is queued for? */
 static int
-blk_older_parked_overlap(const struct dev_blk *b, const struct blk_job *j)
+blk_part_shared(const struct dev_blk *b, const struct blk_job *w, const struct blk_job *j)
+{
+    u64 at = w->sec_lo * 512, left = w->write_bytes, avail = 0;
+
+    for (u32 i = 0; i < w->part_links; i++)
+        for (u32 k = 0; k < j->part_links; k++)
+            if (w->part_link[i].part == j->part_link[k].part)
+                return 1;
+    if (w->part_links != 0 || j->part_links == 0)
+        return 0;
+    for (; left != 0; at += avail, left -= avail) {      /* over more part files than it has links for */
+        const u32 part = b->be.part_at(b->be.ctx, at, &avail);
+
+        if (part >= b->be.stripe_parts || avail == 0)
+            return 0;
+        for (u32 k = 0; k < j->part_links; k++)
+            if (part == j->part_link[k].part)
+                return 1;
+        if (avail > left)
+            avail = left;
+    }
+    return 0;
+}
+
+/* Under b->lock: is `j` queued behind a parked write, in the bytes or in a part file (a part's queue runs in issue order)? */
+static int
+blk_behind_parked(const struct dev_blk *b, const struct blk_job *j)
 {
     for (const struct blk_job *w = b->writes.first; w != NULL && w != j; w = w->next)
-        if (!w->is_flush && !w->admitted && blk_wconflict(w, j))
+        if (!w->is_flush && !w->admitted && (blk_wconflict(w, j) || blk_part_shared(b, w, j)))
             return 1;
     return 0;
 }
 
-/* Admit parked heads in rotation, but reserve enough credit for the oldest
- * eligible head before admitting a younger disjoint head. Otherwise younger
- * overlapping writes could fill the budget and deadlock behind that head. */
+/* Admit parked heads in rotation, but only while the credit fits the oldest, and none that is queued behind a parked write: what it took could be just what that one needs,
+ * and then neither ever runs. */
 static int
 blk_promote(struct dev_blk *b)
 {
@@ -787,7 +809,7 @@ blk_promote(struct dev_blk *b)
             struct blk_job *j = q->first;
 
             if (j == NULL || !blk_admission_fits(b, j) ||
-                (j != oldest && blk_older_parked_overlap(b, j)))
+                (j != oldest && blk_behind_parked(b, j)))
                 continue;
             if (eligible > 1 && j != oldest && b->admitted_jobs != 0 &&
                 (q->admitted_jobs >= (b->admit_job_limit + b->nqueues - 1) / b->nqueues ||
