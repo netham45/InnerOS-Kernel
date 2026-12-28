@@ -83,7 +83,7 @@ A lock that is held for about a microsecond used to cost each waiter a host slee
 * **Which calls:** `FUTEX_WAIT` and `FUTEX_WAIT_BITSET`, private and shared, without a timeout or with a valid one (a relative timeout shorter than the spin does not spin; an invalid one is Linux's to refuse). `FUTEX_LOCK_PI` / `LOCK_PI2` spin while nobody sleeps on the lock, then Linux takes it. Not `FUTEX_CLOCK_REALTIME` waits (glibc's condition variables) and `futex_waitv` (Wine's events): those are long waits.
 * **Only for a holder that runs:** a PI word names its holder, and so does a glibc mutex (third word). `vec_tid_running` looks its host thread up by tid; asleep or in line for a CPU ends the spin at once. For other locks the PS5 policy (`LKL_PRI_ROLE_QUEUED`) says whether a thread of priority 680 to 767 is in line for this CPU: it may be the holder, so the spin ends after four polls. With nobody in line every holder that can run does.
 * **Starvation:** the spinner holds no CPU token, no lock and no lent priority, so a holder at 680 to 740 is never behind it for longer than the 20 us.
-* **Long waits:** a word that outlasts the spin is not spun on for the next 1, 3, 7 ... 63 waits, until a spin succeeds.
+* **Long waits:** a word that outlasts the spin, or whose spin a thread in line ended, is not spun on for the next 1, 3, 7 ... 63 waits, until a spin succeeds. Without the second case every wait of a game that keeps all CPUs busy would pay for the four polls.
 * **One difference from Linux:** a shared wait on a private read-only page whose word differs is `-EAGAIN` here, `-EFAULT` there.
 
 `fastfx wait` counts a spin that succeeds as a hit. `scripts/core-lock-bench.py` measures it in the VM. On the console: UNPROVEN.
