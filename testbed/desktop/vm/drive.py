@@ -375,8 +375,8 @@ def room_for_guest(mib):
 def disks():
     # The installed Bazzite disk stays as it is: writes go to a disk over it. check.py's fast_disks() makes that one and the swap disk.
     sh(['kldload', '-n', 'geom_union'], check=True)
-    sh(['gunion', 'create', '/dev/vtbd5', '/dev/vtbd2'], check=True)
-    return '/dev/vtbd5-vtbd2.union', '/dev/vtbd4'
+    sh(['gunion', 'create', '/dev/vtbd6', '/dev/vtbd2'], check=True)
+    return '/dev/vtbd6-vtbd2.union', '/dev/vtbd5'
 
 
 def boot(disk, load=True):
@@ -408,7 +408,7 @@ def boot(disk, load=True):
         'TB_FREEZE': str(SERVER / 'freeze'),
         'TB_POOL_CAP_MIB': str(c['host_mib']), 'TB_POOL_STAT': str(SERVER / 'pool.stat'), 'PS5WL_GPUD_TEST_VIRGL': '1',
         'VTEST_SOCKET_NAME': str(SERVER / 'gpu-0'), 'PS5WL_SESSION_CONFIG': str(SERVER / 'session.conf'), 'BED_DISPLAY': c['display'],
-        'BED_SCREEN': str(SERVER / 'screen'), 'BED_READY': str(SERVER / 'ready'), 'BED_HALTED': str(SERVER / 'halted'), 'BED_PAD': str(SERVER / 'pad'), 'BED_BRIDGE': str(SERVER / 'bridge')})
+        'BED_SCREEN': str(SERVER / 'screen'), 'BED_STAMPS': str(RUN / 'stamps.log'), 'BED_READY': str(SERVER / 'ready'), 'BED_HALTED': str(SERVER / 'halted'), 'BED_PAD': str(SERVER / 'pad'), 'BED_BRIDGE': str(SERVER / 'bridge')})
     threading.Thread(target=follow_log, daemon=True).start()
     wait_for('the compositor', (SERVER / 'ready').exists, 60)
     debugger()
@@ -427,7 +427,7 @@ def boot(disk, load=True):
         spawn('pads', [RUN / 'pads', SERVER / 'bridge'], 'pads.log')
     wait_for('the sound server', (SERVER / 'pulse').exists, 20)
     argv = [CTL, 'boot', '--ram-mib', c['guest_mib'], '--ncpus', c['guest_cpus'], '--cmdline', c['cmdline'], '--disk-rw', root,
-            '--disk-rw', swap, '--disk-swap', '--disk-ro', '/dev/vtbd3', '--mount-root', '--root-disk', '0', '--root-fstype', 'ext4', '--early-mounts',
+            '--disk-rw', swap, '--disk-swap', '--disk-ro', '/dev/vtbd3', '--disk-ro', '/dev/vtbd4', '--mount-root', '--root-disk', '0', '--root-fstype', 'ext4', '--early-mounts',
             '--newroot', '/newroot', '--init', '/sbin/init', '--init-env', 'SYSTEMD_LOG_TARGET=kmsg', '--netdev', '--net-address', '10.0.2.15', '--snd', SERVER, 'pulse',
             '--fastcall', '--no-oracle', '--gpu', SERVER, 'gpu-0', '--gpu-virgl', '--gpu-require-server',
             '--gpu-region-mib', c['guest_mib'] + c['host_mib'], '--gpu-scanout', c['display'], '--gpu-display', SERVER, 'wayland-0']

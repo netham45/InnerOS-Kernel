@@ -1,0 +1,148 @@
+"""Windows games' starts under Proton, in a running session of drive.py: the disk's Proton (check.py proton) in Valve's container, started as Steam starts it,
+with its own Wine, vkd3d-proton and DXVK. The programs are ours (testbed/desktop/proton/, fixtures/wineapps/), one after the other in one start of Proton:
+
+    copy protection     system calls of its own, the CPU's debug registers, single steps (wine_protection.c)
+    files               reads through a completion port that a second thread empties (wine_reads.c)
+    controller          XInput sees every press with its stick, and turns the motor (pad_start.c)
+    Direct3D 11, 12     a game's start and some hundred frames over the whole screen (d3d11_start.c, d3d12_start.c)
+
+    start(run.py's root, pieces and way_to_display) -> {'proton_files': (True, 'WINE_READS ...'), ...}"""
+import json
+import re
+import struct
+import subprocess
+import threading
+import time
+
+import drive
+from drive import SERVER, SSH, guest
+
+PROTON = 'Proton - Experimental'
+PRESSES = 24
+BATCH = r'''@echo off
+wine_protection.exe > protection.txt
+echo exit %ERRORLEVEL% >> protection.txt
+wine_reads.exe reads.bin port 2000 > files.txt
+echo exit %ERRORLEVEL% >> files.txt
+pad_start.exe PRESSES > controller.txt
+echo exit %ERRORLEVEL% >> controller.txt
+d3d11_start.exe d3d11.stop > d3d11.txt
+echo exit %ERRORLEVEL% >> d3d11.txt
+Borderlands4.exe d3d12.stop copies.bin > d3d12.txt
+echo exit %ERRORLEVEL% >> d3d12.txt
+'''.replace('PRESSES', str(PRESSES))
+# Steam's environment for a game: the number is Borderlands 4's, so Proton and the graphics layers use what they have for it.
+RUN = r'''#!/bin/bash
+lib=$HOME/steamapps; tool="$lib/common/$1" box=$lib/common/SteamLinuxRuntime_4
+export STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.local/share/Steam STEAM_COMPAT_DATA_PATH="$lib/compatdata/$1" STEAM_COMPAT_INSTALL_PATH=$lib/common/start
+export VK_ADD_LAYER_PATH=$STEAM_COMPAT_INSTALL_PATH VK_INSTANCE_LAYERS=VK_LAYER_TESTBED_copies COPY_COUNT=$STEAM_COMPAT_INSTALL_PATH/copies.bin
+export STEAM_COMPAT_LIBRARY_PATHS=$lib STEAM_COMPAT_TOOL_PATHS="$tool:$box" STEAM_COMPAT_APP_ID=1285190 SteamAppId=1285190 SteamGameId=1285190
+mkdir -p "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH"; cd "$STEAM_COMPAT_INSTALL_PATH"
+"$box/_v2-entry-point" --verb=waitforexitandrun -- "$tool/proton" waitforexitandrun "$STEAM_COMPAT_INSTALL_PATH/start.bat"
+echo "exit $?" > proton.txt
+'''
+
+
+LAYER = '''{"file_format_version": "1.1.0", "layer": {"name": "VK_LAYER_TESTBED_copies", "type": "GLOBAL", "library_path": "./copy_count.so", "api_version": "1.4.300",
+"implementation_version": "1", "description": "counts copies between buffers"}}'''
+
+
+# into the guest's journal: what KWin thinks of each window, for a game that didn't get to the display
+WINDOWS = r'''cat > /tmp/dg-windows.js <<'J'
+for (const w of workspace.windowList()) { const f = w.frameGeometry; print("dg-window", w.caption, w.fullScreen, w.active, w.keepAbove, f.x, f.y, f.width, f.height, w.output.devicePixelRatio); }
+J
+n=dg$RANDOM; q=$(command -v qdbus6 || command -v qdbus-qt6 || command -v qdbus)
+$q org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript /tmp/dg-windows.js $n; $q org.kde.KWin /Scripting org.kde.kwin.Scripting.start; sleep 1; $q org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript $n'''
+
+
+def prepare(root):
+    """The disk becomes Steam's library folder, which Steam and the container write to."""
+    root('set -e; mkdir -p /run/proton; mount -o ro /dev/vdd /run/proton; cd /home/bazzite; mkdir -p steamapps/common .proton/up .proton/work; '
+         'mount -t overlay -o lowerdir=/run/proton,upperdir=/home/bazzite/.proton/up,workdir=/home/bazzite/.proton/work overlay steamapps/common; '
+         'mkdir steamapps/common/start; chown bazzite: steamapps steamapps/common steamapps/common/start')
+    with subprocess.Popen(['tar', '-C', '/root/windows', '-cf', '-', '.'], stdout=subprocess.PIPE) as tar:
+        subprocess.run([*SSH, 'tar -C steamapps/common/start -xf -'], stdin=tar.stdout, timeout=60, check=True)
+    for name, text in ('start.bat', BATCH.replace('\n', '\r\n')), ('start.sh', RUN), ('copy_count.json', LAYER):
+        subprocess.run([*SSH, f'cat > steamapps/common/start/{name}; chmod +x steamapps/common/start/{name}'], input=text.encode(), timeout=30, check=True)
+    guest("""python3 -c "import array; open('steamapps/common/start/reads.bin', 'wb').write(array.array('Q', range(0, 256 << 20, 8)).tobytes())" """, 60)
+
+
+def rows(text):
+    return [json.loads(line) for line in text.splitlines() if line.startswith('{') and line.rstrip().endswith('}')]
+
+
+def press(said, done):
+    """The controller's part: how long the motor took to answer each press."""
+    def pad(button, stick):
+        with open(SERVER / 'pad', 'r+b', buffering=0) as f:
+            f.write(struct.pack('<I6BB', 0x4000 if button else 0, stick, 128, 128, 128, 0, 0, 1))
+            f.seek(11)
+            return f.read(1)[0]
+    pad(False, 128)
+    while pad(False, 128) != 255:                           # the game has found the controller
+        if done.wait(0.02):
+            return
+    for n in range(PRESSES):
+        stick = n * 8 + 4
+        pad(False, stick)
+        time.sleep(0.06)
+        start = time.monotonic()
+        while pad(True, stick) != (n + 1) * 8 and time.monotonic() - start < 2:
+            time.sleep(0.002)
+        said.append(round((time.monotonic() - start) * 1000))
+        pad(False, stick)
+        time.sleep(0.06)
+
+
+def start(root, pieces, way_to_display):
+    prepare(root)
+    before = sum(pieces()[0])
+    folder = 'steamapps/common/start'
+    guest(f'systemd-run --user --quiet --collect --unit=dg-proton -E WAYLAND_DISPLAY -E DISPLAY -E XAUTHORITY '
+          f'sh -c \'exec $HOME/{folder}/start.sh "{PROTON}" > $HOME/{folder}/proton.log 2>&1\'', 40)
+    seen, answers, done, began_at = {}, [], threading.Event(), time.monotonic()
+    hand = threading.Thread(target=press, args=(answers, done))
+    hand.start()
+    files = lambda: dict(re.findall(r'== (\w+)\.txt ==\n(.*?)(?=^== |\Z)', guest(f'cd {folder}; for f in *.txt; do echo "== $f =="; cat $f; done; true', 20) or '', re.S | re.M))
+    began, direct, shown, log = {}, {}, {}, drive.RUN / 'gpud.log'
+    while time.monotonic() - began_at < 200:
+        out = files()
+        for kind in out:
+            began.setdefault(kind, round(time.monotonic() - began_at, 1))
+            shown.setdefault(kind, log.stat().st_size)
+        for kind in ('d3d11', 'd3d12'):
+            if '"ready"' in out.get(kind, '') and kind not in direct:
+                direct[kind] = way_to_display(before, shown[kind])
+                if not direct[kind][0]:
+                    guest(WINDOWS, 30)
+                drive.save(f'proton-{kind}')
+                guest(f'touch {folder}/{kind}.stop', 20)
+        if 'proton' in out:
+            break
+        time.sleep(0.5)
+    else:
+        guest('systemctl --user kill -s KILL dg-proton; true', 20)
+        out = files()
+    done.set()
+    hand.join(60)
+    (SERVER / 'pad').write_bytes(bytes(16))                 # unplugged
+    (drive.RUN / 'proton.log').write_text(
+        (guest(f'cat {folder}/proton.log', 20) or '') + ''.join(f'\n== {kind}\n{text}' for kind, text in out.items()))
+
+    ended = lambda kind: out.get(kind, '').rstrip().endswith('exit 0')
+    last = lambda kind: out.get(kind, 'it did not start').strip()[-300:]
+    protection = {part: state for part, state in re.findall(r'^PROTECTION (\w+) (\w+)', out.get('protection', ''), re.M)}
+    seen['proton_protection'] = ended('protection') and set(protection) == {'step', 'debug', 'direct'}, protection if ended('protection') else last('protection')
+    read = re.search(r'WINE_READS .*', out.get('files', ''))
+    seen['proton_files'] = ended('files') and bool(read), read[0].strip() if read else last('files')
+    slow = sorted(answers)[len(answers) * 9 // 10] if answers else None
+    seen['proton_controller'] = ended('controller') and len(answers) == PRESSES and slow <= 100, f'{last("controller")}; the motor answered 9 of 10 within {slow} ms'
+    for kind in ('d3d11', 'd3d12'):
+        way = direct.get(kind, (False, 'no frames'))
+        told = {key: value for row in rows(out.get(kind, '')) for key, value in row.items()}
+        seen[f'proton_{kind}'] = ended(kind) and way[0], {**told, 'to the display': way[1], **({} if ended(kind) else {'end': last(kind)})}
+    # `told` is Direct3D 12's: the answers of an AMD APU on Windows, with which a game gets its depth buffer and copies none of its buffers
+    memory = {key: told.get(key) for key in ('uma', 'coherent', 'depth_buffer', 'buffer_copies', 'wrong')}
+    seen['proton_no_copies'] = ended('d3d12') and memory == {'uma': 1, 'coherent': 0, 'depth_buffer': True, 'buffer_copies': 0, 'wrong': 0}, memory
+    print(json.dumps({'proton': {'all': round(time.monotonic() - began_at, 1), **began}}), flush=True)
+    return seen

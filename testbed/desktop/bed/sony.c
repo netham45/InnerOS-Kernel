@@ -30,6 +30,7 @@
 #include "ps5.h"
 #include "video_mode.h"
 #include "direct_scanout.h"
+#include "runtime.h"
 
 #define ERROR_INVALID ((int)0x80020016)
 #define ERROR_NO_MEMORY ((int)0x8002000c)
@@ -177,12 +178,33 @@ int sceKernelMapDirectMemory(void **address, size_t bytes, int prot, int flags, 
     return place(address, bytes, PROT_READ | PROT_WRITE, flags, pool_fd, physical, align);
 }
 int32_t sceKernelReserveVirtualRange(void **address, size_t bytes, int flags, size_t align) { return place(address, bytes, PROT_NONE, flags, -1, 0, align); }
-int32_t sceKernelMapFlexibleMemory(void **address, size_t bytes, int prot, int flags) { (void)prot; return place(address, bytes, PROT_READ | PROT_WRITE, flags, -1, 0, PAGE); }
-int32_t sceKernelReleaseFlexibleMemory(void *address, size_t bytes) { return munmap(address, bytes) ? ERROR_INVALID : 0; }
+
+/* Flexible memory: the title's, less what the console's system had of it for modules, libc and thread stacks when its heap was full (Borderlands 4's shaders on v0.1.370: the
+ * heap got 296 MiB).  Only the process heap maps it here. */
+#define SYSTEM_FLEXIBLE_MIB 276u
+static _Atomic size_t flexible_used;
+int32_t sceKernelMapFlexibleMemory(void **address, size_t bytes, int prot, int flags)
+{
+    (void)prot;
+    const int rc = place(address, bytes, PROT_READ | PROT_WRITE, flags, -1, 0, PAGE);
+    if (!rc) flexible_used += bytes;
+    return rc;
+}
+int32_t sceKernelReleaseFlexibleMemory(void *address, size_t bytes)
+{
+    if (munmap(address, bytes)) return ERROR_INVALID;
+    flexible_used -= bytes;
+    return 0;
+}
 int sceKernelMunmap(void *address, size_t bytes) { return munmap(address, bytes) ? ERROR_INVALID : 0; }
 int sceKernelMprotect(const void *address, size_t bytes, int prot) { return mprotect((void *)(uintptr_t)address, bytes, prot & 3) ? ERROR_INVALID : 0; }
-int sceKernelConfiguredFlexibleMemorySize(size_t *bytes) { *bytes = (size_t)1 << 30; return 0; }
-int sceKernelAvailableFlexibleMemorySize(size_t *bytes) { *bytes = (size_t)768 << 20; return 0; }
+int sceKernelConfiguredFlexibleMemorySize(size_t *bytes) { *bytes = (size_t)PS5WL_HOST_FLEXIBLE_MIB << 20; return 0; }
+int sceKernelAvailableFlexibleMemorySize(size_t *bytes)
+{
+    const size_t all = (size_t)(PS5WL_HOST_FLEXIBLE_MIB - SYSTEM_FLEXIBLE_MIB) << 20, used = flexible_used;
+    *bytes = all > used ? all - used : 0;
+    return 0;
+}
 
 /* ---- the display ---- */
 #define SLOTS 16

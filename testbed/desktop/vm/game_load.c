@@ -548,7 +548,7 @@ static struct {
     atomic_ullong read;
     atomic_ullong waited_us;                  /* the loaders' first writes to pages of the game's own memory in this level, all threads together: nearly all of it is swap */
     pthread_barrier_t begin, end;
-    double slowest[THREADS];
+    struct slowest { double s, at, no_cpu; long reads; uint64_t bytes; } slowest[THREADS];      /* the buffer that took longest: at (CLOCK_REALTIME) its end, without a CPU, pages read meanwhile */
 } game;
 
 /* Sizes as a game's: most of them small, most of the memory in the big ones. Scaled so that they fill gpu_mib. */
@@ -612,13 +612,23 @@ static void *loader(void *arg)
     const unsigned me = (uintptr_t)arg;
     struct commands *c = &game.commands[me];
     uint8_t *raw = malloc(SLOT);
+    const int stat = open("/proc/thread-self/schedstat", O_RDONLY);
     for (;;) {
         pthread_barrier_wait(&game.begin);
         for (unsigned i; (i = atomic_fetch_add(&game.next, 1)) < game.nbuffers; ) {
             const uint64_t dice = word(i * 3 + game.level * 1000003ull), size = game.bytes[i], bytes = resource(i), place = game.place[i];
-            const double t = now();
+            struct rusage use;
+            getrusage(RUSAGE_THREAD, &use);
+            const long reads = use.ru_majflt;
+            const double queued = no_cpu(stat), t = now();
             const VkResult r = buffer_make(&game.buffers[i], size, -1, false);
-            if (now() - t > game.slowest[me]) game.slowest[me] = now() - t;
+            const double took = now() - t;
+            if (took > game.slowest[me].s) {
+                struct timespec wall;
+                clock_gettime(CLOCK_REALTIME, &wall);
+                getrusage(RUSAGE_THREAD, &use);
+                game.slowest[me] = (struct slowest){ took, wall.tv_sec + wall.tv_nsec / 1e9, no_cpu(stat) - queued, use.ru_majflt - reads, size };
+            }
             if (r != VK_SUCCESS) {
                 /* beside the buffers: the loaders' staging, and the window's images, fullscreen, too */
                 atomic_fetch_add((game.held + size) / MIB + THREADS * SLOT / MIB + 192 > game.told ? &game.beyond : &refused, 1);
@@ -739,17 +749,18 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
         pthread_barrier_wait(&game.end);
         const double loaded = now();
         check_buffers();
-        double slowest = 0;
+        struct slowest slowest = game.slowest[0];
         uint64_t got = 0;
-        for (unsigned i = 0; i < THREADS; i++) if (game.slowest[i] > slowest) slowest = game.slowest[i];
+        for (unsigned i = 1; i < THREADS; i++) if (game.slowest[i].s > slowest.s) slowest = game.slowest[i];
         for (unsigned i = 0; i < nbuffers; i++) if (game.buffers[i].handle) got += game.bytes[i];
         const long long own = proc("/proc/self/status", "RssAnon") + proc("/proc/self/status", "VmSwap");
         printf("{\"level\": %u, \"seconds\": %.2f, \"free_s\": %.2f, \"read_mib\": %llu, \"read_again_percent\": %.2f, \"gpu_mib\": %llu, \"asked_mib\": %llu, \"slowest_buffer_ms\": %.0f, "
                "\"own_mib\": %lld, \"told_mib\": %llu, \"beyond_told\": %u, \"frames\": %u, \"late_frames\": %u, \"worst_frame_ms\": %.0f, \"freeze_ms\": %.0f, \"freeze_no_cpu_ms\": %.0f, \"freeze_page_reads\": %ld, \"wrong\": %d, \"refused\": %d, \"why\": %d",
-               game.level, loaded - start, freed - start, game.read / MIB, game.read ? 100.0 * 4096 * game.again / game.read : 0.0, (unsigned long long)(got / MIB), (unsigned long long)gpu_mib, slowest * 1000,
+               game.level, loaded - start, freed - start, game.read / MIB, game.read ? 100.0 * 4096 * game.again / game.read : 0.0, (unsigned long long)(got / MIB), (unsigned long long)gpu_mib, slowest.s * 1000,
                own >> 10, (unsigned long long)game.told, game.beyond, show.frames, show.late, show.worst * 1000, worst_beat * 1000, worst_no_cpu * 1000, worst_reads, wrong, refused - game.refused, why);
         game.refused = refused;
-        printf(", \"own_wait_ms\": %.0f", game.waited_us / 1e3);
+        printf(", \"own_wait_ms\": %.0f, \"slowest\": {\"at\": %.2f, \"kib\": %llu, \"no_cpu_ms\": %.0f, \"page_reads\": %ld}", game.waited_us / 1e3, slowest.at, (unsigned long long)slowest.bytes >> 10,
+               slowest.no_cpu * 1000, slowest.reads);
         for (int i = 0; i < NAMES; i++) {
             const long long d = proc("/proc/vmstat", names[i]) - before[i];
             printf(", \"%s\": %lld", names[i], d);

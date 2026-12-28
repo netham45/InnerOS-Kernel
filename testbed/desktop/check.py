@@ -5,6 +5,7 @@
     testbed/desktop/check.py --profile release ...                   # the same on the build without profiling (docs/BUILD_PROFILES.md)
     testbed/desktop/check.py --only windows ...                      # only the parts a change touches; that gives no release result
     testbed/desktop/check.py image                                   # once: installs Bazzite on kvmhost, about 35 minutes
+    testbed/desktop/check.py proton                                  # once, and for a newer one: Proton as Steam has it now
     testbed/desktop/check.py judge testbed/artifacts/desktop/RUN      # judges saved evidence again
 
 REV is a commit or tag (default: HEAD) of ~/ps5_wayland, ~/lkl-freebsd, ~/inneros/inneros-usbipd and ~/inneros/InnerOS-Launcher. The check itself is
@@ -17,9 +18,9 @@ gpud with our virglrenderer patches -> Zink with our Mesa patches -> a Vulkan la
 gpud runs inside our compositor, built as for the PS5, and the pictures are what that compositor puts out, the pointer included.
 
 Stand-ins: bed/sony.c for Sony's libraries (video output, direct memory), bed/session.c for the core's loader and BOOT, layer/ for RADV's
-memory rules (freed buffers, image sizes), FreeBSD's PulseAudio for ours, vm/game_load.c for the game. So this can't see: RADV itself (its compiler,
-formats, tiling, lost GPU, long waits), Sony's kernel, scheduler and
-memory limits, our PS5 loader, sleep, and real speed: the CPU draws the picture.
+memory rules (freed buffers, image sizes), FreeBSD's PulseAudio for ours, vm/game_load.c and proton/ for the games. So this can't see: RADV itself (its
+compiler, formats, tiling, lost GPU, long waits), Sony's kernel, scheduler and disk, our PS5 loader, sleep, Proton 11.0 (only Steam accounts get it), and
+real speed: the CPU draws the picture. NOT_COVERED says so in every result.
 
 The first run of a version builds it (on kvmhost and in the VM); later runs reuse it. Evidence: testbed/artifacts/desktop/RUN/.
 Exit status 0: PASS, 1: FAIL, 2: no result (a part was left out, or the check itself didn't work)."""
@@ -89,10 +90,18 @@ OLD_OPTIONS = ('-DLKL_TARGET_GPU_CTX_TRACE=1 -DLKL_GPU_RES_TRACE=1 -DLKL_GPU_BLO
 RULES = {
     'launch_again': 'a launch over a killed, frozen session',
     'clock': 'the clock is right at the start',
+    'wallpaper': 'the desktop has its wallpaper, one picture of 34 MB',
     'steam': 'Steam opens and downloads',
     'game_gpu': 'a game gets the real GPU, on the desktop and in Steam\'s container',
     'vulkan_windows': 'a Vulkan window shows its picture',
     'killed_program': 'a program killed with waiting GPU work leaves nothing behind',
+    'shader_rebuild': "a game's shaders are built anew by twelve programs at once",
+    'proton_d3d12': "a Direct3D 12 game starts under Proton and its frames go to the display without a copy",
+    'proton_no_copies': "a Direct3D 12 game hears that the GPU shares the CPU's memory, gets its depth buffer and copies none of its buffers",
+    'proton_d3d11': 'a Direct3D 11 game does',
+    'proton_files': 'a Windows game reads its files right',
+    'proton_protection': "a Windows game's copy protection gets its own system calls and debug registers",
+    'proton_controller': 'a Windows game gets every press of a controller, and turns its motors',
     'game_window': "the game's picture is on the television",
     'no_copy': 'the fullscreen game goes to the display without a copy',
     'game_level': 'a game loads a level as fast as before',
@@ -118,11 +127,13 @@ RULES = {
     'memory_freed': 'freed memory comes back',
     'picture': 'the picture follows every step',
     'cursor': 'the cursor is on the picture',
+    'stale_frame': 'no picture is older than one that was shown before it',
     'crashes': 'no program crashed or was killed',
     'kernel_quiet': 'the kernel stays quiet',
 }
-PARTS = ('relaunch', 'steam', 'windows', 'killed', 'game', 'desktop', 'devices', 'close', 'poweroff')
-
+PARTS = ('relaunch', 'steam', 'windows', 'killed', 'frames', 'proton', 'game', 'desktop', 'devices', 'close', 'poweroff')
+TIMED = {'steam', 'killed', 'proton', 'game'}       # these have kvmhost to themselves
+NOT_COVERED = "a real PS5 GPU and its driver, Sony's scheduler and disk, the PS5 loader and the launcher, Proton 11.0"
 
 
 
@@ -199,7 +210,7 @@ def have(name):
 
 def piece(kind, name, *argv):
     """Builds one piece in the VM and keeps it on kvmhost."""
-    r = vm(f'sh {TB}/testbed/desktop/vm/pieces.sh {kind} {name} {" ".join(argv)} > {TB}/{name}.log 2>&1; echo EXIT=$?; tail -30 {TB}/{name}.log', timeout=7200)
+    r = vm(f'sh {TB}/testbed/desktop/vm/pieces.sh {kind} {name} {" ".join(argv)} > {TB}/{name}.log 2>&1; echo EXIT=$?; tail -30 {TB}/{name}.log; grep -m 5 -A 4 "error: " {TB}/{name}.log', timeout=7200, check=False)
     if 'EXIT=0' not in r.stdout:
         raise Broken(f'{kind} did not build:\n{r.stdout[-4000:]}')
     kvm(f'mkdir -p {STORE}/pieces && {HOST_TO_VM} root@127.0.0.1 tar -C {TB} -cf - {name} > {STORE}/pieces/{name}.tar.new && '
@@ -216,7 +227,7 @@ def prepare(core_rev, frontend_rev, usbipd_rev):
     profile = () if PROFILE == 'profiled' else (PROFILE,)
     core = f'core-{digest(*entries(ROOT, core_rev), options, CORE_EDIT, 'usbip', *profile)}'
     mesa = 'mesa-' + digest(*(git(FRONTEND, 'rev-parse', f'{frontend_rev}:{p}') for p in ('deps/mesa/patches', 'deps/versions.lock.json')),
-                            (HERE.parent / 'vm/mesa.sh').read_text(), (HERE / 'vm/pieces.sh').read_text(), (HERE / 'layer/radv_retire.py').read_text(),
+                            (HERE.parent / 'vm/mesa.sh').read_text(), (HERE / 'vm/pieces.sh').read_text(), (HERE / 'vm/mesa_heap.c').read_text(), (HERE / 'layer/radv_retire.py').read_text(),
                             *(p.read_text() for p in sorted((HERE.parent / 'vm/mesa-patches').glob('*.patch'))))
     # the frontend is linked to that Mesa by its path, and compiled with the core's headers
     frontend = 'frontend-' + digest(*entries(FRONTEND, frontend_rev, 'deps', 'common/', 'env', 'gpu-server/', 'compositor/'),
@@ -287,7 +298,7 @@ def build(core, mesa, frontend, frontend_rev, missing):
             log(f'building {kind} {name} in the VM')
             stage_sources(FRONTEND, frontend_rev, f'{STORE}/src/{name}', ('gpu-server', 'deps', 'common', 'env', 'compositor'))
             # the pinned archives this machine already has; deps/sources.py checks their hashes and fetches the rest
-            archives = [p for p in (FRONTEND / '.cache/deps').glob('*') if p.name.startswith(('mesa-', 'pacbrew-mesa-', 'virglrenderer-', 'wlroots-'))]
+            archives = [p for p in (FRONTEND / '.cache/deps').glob('*') if p.name.startswith(('mesa-', 'pacbrew-mesa-', 'virglrenderer-', 'wlroots-', 'wayland-'))]
             if archives:
                 kvm(f'mkdir -p {STORE}/src/{name}/.cache/deps')
                 run(['rsync', '-a', *map(str, archives), f'{HOST}:{STORE}/src/{name}/.cache/deps/'], timeout=900)
@@ -354,14 +365,34 @@ def game_disk():
     return disk
 
 
+STEAMCMD = f'podman run --rm -v {STORE}/proton:/proton docker.io/steamcmd/steamcmd:latest +@sSteamCmdForcePlatformType linux'
+RUNTIME = 'https://repo.steampowered.com/steamrt4/images'
+
+
+def make_proton():
+    """A disk with Proton Experimental and its container as Steam has them now, in the folders Steam puts them in. Steam gives Experimental to everybody, Proton
+    11.0 only to an account. The container is the one Valve publishes for its depot."""
+    kvm(f'''set -e; mkdir -p {STORE}/proton; cd {STORE}/proton
+{STEAMCMD} +force_install_dir '/proton/Proton - Experimental' +login anonymous +app_update 1493710 validate +quit > steam.log 2>&1 || {{ tail -5 steam.log; exit 1; }}
+grep -q 'fully installed' steam.log
+v=$(curl -fsSL {RUNTIME}/latest-container-runtime-depot.txt | tr -d '\\n'); curl -fsSL -o runtime.tar.xz {RUNTIME}/$v/SteamLinuxRuntime_4.tar.xz
+curl -fsSL {RUNTIME}/$v/SHA256SUMS | sed -n 's/ [ *]SteamLinuxRuntime_4.tar.xz$/  runtime.tar.xz/p' | sha256sum -c > /dev/null
+rm -rf SteamLinuxRuntime_4 disk; tar -xf runtime.tar.xz; rm runtime.tar.xz; mkdir disk; cp -al 'Proton - Experimental' SteamLinuxRuntime_4 disk/
+chown -Rh 1000:1000 disk; mke2fs -q -t ext4 -O ^has_journal -d disk {STORE}/image/proton.raw.new $(($(du -sm disk | cut -f1) * 11 / 10 + 200))M
+rm -rf disk; chmod 444 {STORE}/image/proton.raw.new; mv {STORE}/image/proton.raw.new {STORE}/image/proton.raw''', timeout=3600)
+    log('on the disk: ' + ', '.join(kvm(f"cd {STORE}/proton; cat */version; echo SteamLinuxRuntime_4 $(sed -n 's/^depot\\t//p' SteamLinuxRuntime_4/VERSIONS.txt)").stdout.split('\n')))
+
+
 def fast_disks(vm_mib):
     """Disks nearer to the console's: kvmhost's own turn, so a page took milliseconds that the console's drive has in 0.1 ms. The game's files and the
     swap disk are in memory (only what is written: 4 GiB of swap in this run); what the guest writes to its root goes to a file, past kvmhost's memory, and
     an fsync waits for no disk."""
-    ram, files = f'/dev/shm/dgate-slot{SLOT}', game_disk()
+    ram, files, proton = f'/dev/shm/dgate-slot{SLOT}', game_disk(), f'{STORE}/image/proton.raw'
+    if kvm(f'test -f {proton}', check=False).returncode:
+        raise Broken('there is no disk with Proton on kvmhost yet: run `testbed/desktop/check.py proton` once')
     kvm(f'rm -rf {ram}; mkdir {ram} && cp {files} {ram}/game-files.raw && truncate -s 8G {ram}/swap.raw && rm -f {STORE}/upper{SLOT}.raw && '
         f'truncate -s $(stat -c %s {STORE}/image/bazzite.raw) {STORE}/upper{SLOT}.raw', timeout=300)
-    return '--data-disk', f'{ram}/game-files.raw', '--scratch-disk', f'{ram}/swap.raw', '--scratch-disk', f'{STORE}/upper{SLOT}.raw'
+    return '--data-disk', f'{ram}/game-files.raw', '--data-disk', proton, '--scratch-disk', f'{ram}/swap.raw', '--scratch-disk', f'{STORE}/upper{SLOT}.raw'
 
 
 NO_ROOM = 'insufficient free memory|another big VM|VM RAM budget exceeded'         # what scripts/kvm-kmod/remote.py says when a VM doesn't fit
@@ -410,7 +441,13 @@ def take(names, vm_mib, room_mib, files_mib, start):
                     log(f'waiting for memory on {HOST}, without a lock: {why}')
                 noted = why
                 time.sleep(10)
-            locks = hold(f'the locks {", ".join(names)}', f'bash -c {shlex.quote(TAKE)} take {" ".join(names)}', then='')
+            # while this waits for the locks of the VMs beside it, no new one of those starts (vm-place.sh)
+            first = hold('the place before other VMs', 'flock /root/lanes/first.lock') if 'small' in names else None
+            try:
+                locks = hold(f'the locks {", ".join(names)}', f'bash -c {shlex.quote(TAKE)} take {" ".join(names)}', then='')
+            finally:
+                if first:
+                    first.terminate()
             try:
                 if not (why := no_room(vm_mib, room_mib, files_mib)):
                     start()
@@ -441,10 +478,11 @@ def hold(what, command, then=" sh -c 'echo got; cat > /dev/null'"):
     return holder
 
 
-# From the game's start until the desktop's programs are back the session has kvmhost to itself: with builds beside it on the same cores everything in it took
-# twice as long. The builds stand still meanwhile (build-place.sh puts them all in one slice). Whatever happens here, they go on when this ends.
+# From its start until the desktop's programs are back the session has kvmhost to itself: with builds beside it on the same cores everything in it took twice as
+# long, and Steam's update window up to 4.9 s instead of 20 ms. The builds stand still meanwhile (build-place.sh puts them all in one slice). Whatever happens
+# here, they go on when this ends.
 ALONE = """slice=/sys/fs/cgroup/build.slice/cgroup.freeze
-systemctl start build.slice; trap 'echo 0 > $slice' EXIT; echo 1 > $slice; timeout 1200 "$@\""""
+systemctl start build.slice; trap 'echo 0 > $slice' EXIT; echo 1 > $slice; timeout 1800 "$@\""""
 
 
 class Alone:
@@ -465,6 +503,34 @@ class Alone:
         wall, machine, kvmhost, session, waited = (b - a for a, b in zip(self.before, self.used()))
         self.holder.terminate()
         return {'seconds': round(wall), 'others_cpus': round((kvmhost - session) / wall, 2), 'outside_cpus': round((machine - kvmhost) / wall, 2), 'waited_percent': round(100 * waited / wall, 2)}
+
+
+# Four times a second, for how many ms the VM's threads were ready to run and had no CPU: `worst_ms` one of them, `waited_ms` all, `ran_ms` what they got.
+WAITS = """import json, os, sys, time
+tasks = '/proc/%s/task/' % open(sys.argv[1]).read().strip()
+def read():
+    seen = {}
+    for task in os.listdir(tasks):
+        try: seen[task] = [int(n) / 1e6 for n in open(tasks + task + '/schedstat').read().split()[:2]]
+        except OSError: pass
+    return seen
+old = read()
+while True:
+    time.sleep(0.25)
+    new = read()
+    both = [(new[t][0] - old[t][0], new[t][1] - old[t][1]) for t in new if t in old]
+    print(json.dumps({'t': round(time.time() + float(sys.argv[2]), 2), 'worst_ms': round(max(w for _, w in both)), 'waited_ms': round(sum(w for _, w in both)),
+                      'ran_ms': round(sum(r for r, _ in both))}), flush=True)
+    old = new"""
+
+
+def record_waits(path):
+    """Writes WAITS to a file, in the VM's time, until the returned process ends."""
+    now = "python3 -c 'import time; print(time.time())'"
+    before, inside, after = map(float, kvm(f'{now}; {HOST_TO_VM} root@127.0.0.1 {shlex.quote(now)}; {now}').stdout.split())
+    with open(path, 'w') as out:
+        return subprocess.Popen(['ssh', '-o', 'BatchMode=yes', HOST, f'python3 -c {shlex.quote(WAITS)} /root/klkl/slot{SLOT}/qemu.pid {inside - (before + after) / 2:.3f}'],
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)
 
 
 def idle_cpus():
@@ -524,12 +590,21 @@ def session(core, frontend, usbipd, a, parts, beside):
     remote = f'{TB}/runs/session'
     vm(f'rm -rf {remote} && mkdir -p {remote} && cat > {remote}/config.json', input=json.dumps(config))
     kvm(f'{HOST_TO_VM} root@127.0.0.1 "umask 077; cat > /root/guest_key" < {STORE}/image/guest_key')
-    for program in ('gpu_pick', 'gpu_killed', 'game_load'):         # Linux programs for the guest: built on kvmhost
+    for program in ('gpu_pick', 'gpu_killed', 'game_load', 'shader_rebuild'):         # Linux programs for the guest: built on kvmhost
         tool = f'{STORE}/{program}-slot{SLOT}'
         kvm(f'gcc -O2 -x c -o {tool} - -ldl -lpthread && {HOST_TO_VM} root@127.0.0.1 "cat > /root/{program}" < {tool}; r=$?; rm -f {tool}; exit $r',
             input=(HERE / f'vm/{program}.c').read_text())
+    windows = HERE / 'proton'                                       # Windows programs: with its mingw-w64
+    build = f'{STORE}/windows-slot{SLOT}'
+    kvm(f'rm -rf {build}; mkdir {build}')
+    run(['scp', '-q', *map(str, sorted(windows.glob('*.[ch]'))), *(str(TREE / f'fixtures/wineapps/{name}.c') for name in ('wine_reads', 'wine_protection')),
+         str(HERE / 'vm/copy_count.c'), f'{HOST}:{build}/'])
+    kvm(f'''set -e; cd {build}; cc='x86_64-w64-mingw32-gcc -O2 -Wall'
+$cc -o Borderlands4.exe d3d12_start.c -ld3d12 -ldxgi -ldxguid -luuid -luser32; $cc -o d3d11_start.exe d3d11_start.c -ld3d11 -ldxgi -ldxguid -luuid -luser32
+for p in pad_start wine_reads wine_protection; do $cc -o $p.exe $p.c; done; gcc -O2 -Wall -shared -fPIC -fvisibility=hidden -o copy_count.so copy_count.c
+tar -cf - *.exe copy_count.so | {HOST_TO_VM} root@127.0.0.1 'rm -rf /root/windows; mkdir /root/windows; tar -C /root/windows -xf -'; rm -rf {build}''')
     log(f'the run: {", ".join(parts)}')
-    alone, host = None, {}
+    alone, host, waits = Alone() if TIMED & set(parts) else None, {}, record_waits(out / 'host-waits.jsonl')
     with subprocess.Popen([*VM_SSH, 'root@127.0.0.1', f'python3 {TB}/testbed/desktop/vm/run.py {remote}/config.json {remote}'],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
         # SIGINT: it saves the evidence and stops the guest
@@ -544,16 +619,17 @@ def session(core, frontend, usbipd, a, parts, beside):
                     if alone and row['row'] == 'programs_back':
                         host, alone = alone.end(), None
                         beside()
+                elif line.startswith('{"proton"'):
+                    log('     Proton: ' + line.strip())
                 elif line.startswith('{'):
                     row = json.loads(line)
                     log(f"     {row['n']:3} {row['step']}: " + ('NO CHANGE' if row.get('stopped') else f"{row.get('changed_s', '-')} s"))
-                    if row['step'] == 'open Konsole' and 'game' in parts:           # the last step but one before the game
-                        alone = Alone()
                 elif line.startswith(('DEAD', 'Traceback')):
                     log(' ', line.strip())
         overrun.cancel()
         if alone:
             host = alone.end()
+    waits.terminate()
     (out / 'host.json').write_text(json.dumps(host))
     run(['rsync', '-a', '--exclude=*.img', '--exclude=*.core', '-e', shlex.join(VM_SSH), f'root@127.0.0.1:{remote}/', f'{out}/'], timeout=600)
     return out
@@ -568,6 +644,30 @@ def software_driver_compiles(stacks):
     """The one standstill that is the test bed's own: LLVM compiles a shader inside a submission to lavapipe, for up to 10 s, and what was submitted and
     everything that needs the queue's lock waits. The console has no lavapipe."""
     return any('lvp_queue_submit' in thread and 'libLLVM' in thread and re.search(r'gallivm_|_compile_cb', thread) for thread in re.split(r'\n(?=\s*\*? ?thread #\d+)', stacks))
+
+
+def old_frames(text):
+    """What the display showed, picture by picture (stamps.log, written by bed/sony.c): the numbers the test programs drew on their frames. Each program counts up,
+    so a number below the highest one shown so far is an old frame, and one that changes while its picture is on the screen was shown before it was drawn.
+    Returns [time, program, number, the highest before, what] of each fault, and [time, program] of every number read."""
+    highest, faults, read = {}, [], []
+    for line in text.splitlines():
+        what, at, _, slot, *strips = line.split()
+        largest = {}                            # a program's window can be on the picture twice, small in the overview or the task bar
+        for strip in strips:
+            program, _, rest = strip.partition(':')
+            if rest:
+                number, place = rest.split('@')
+                largest[program] = max(largest.get(program, (0, 0)), (int(place.split(',')[2]), int(number)))
+        for program, (_, number) in largest.items():
+            read.append((float(at), program))
+            before = highest.get(program, -1)
+            if number < before:
+                faults.append([float(at), program, number, before, f'{what} from {"our" if int(slot) < 3 else "a guest"} buffer {slot}'])
+            elif what == 'changed' and number > before:
+                faults.append([float(at), program, number, before, f'drawn while buffer {slot} was on the screen'])
+            highest[program] = max(before, number)
+    return faults, read
 
 
 def judge(out):
@@ -657,6 +757,14 @@ def judge(out):
           + (f"; the session died: {outcome['dead']}" if outcome.get('dead') else ''))
     hidden = [f"{s['n']} {s['step']}" for s in steps if s['step'].startswith('cursor') and s.get('result') != 'cursor shown']
     check('cursor', hidden, f'missing in {len(hidden)} of {sum(s["step"].startswith("cursor") for s in steps)} looks: {hidden[:6]}')
+    if (out / 'frames.json').exists():
+        # its own part, and the game's window all through the levels and the desktop steps; every session of the run is a file
+        shown = [old_frames(log.read_text()) for log in sorted(out.glob('**/stamps.log'))]
+        faults, read = ([entry for session in shown for entry in session[n]] for n in (0, 1))
+        numbers = {what: sum(start <= at <= end for at, _ in read) for what, start, end in json.loads(text('frames.json'))}
+        blind = [what for what, n in numbers.items() if n < 10]
+        check('stale_frame', faults or blind, f'{len(faults)} old frames in {len(read)} numbers read' + (f', first: {faults[:4]}' if faults else '') +
+              (f'; nothing to judge in: {blind}' if blind else f'; at least {min(numbers.values())} in each of {len(numbers)} ways to show them'))
     dumps = [line for line in text('guest-coredumps.txt').splitlines() if re.search(r'SIG[A-Z]+', line)]
     crashes = re.findall(r'GPU process exited unexpectedly[^\n]*|context lost via Skia OOM|Renderer process crashed[^\n]*', journal)
     restarted = {name for a, b in zip(steps, steps[1:]) for name in a['pids'] if b['pids'] and b['pids'].get(name) != a['pids'][name]
@@ -667,6 +775,12 @@ def judge(out):
           + (f'; first: {(dumps + crashes)[0][:140]}' if dumps or crashes else ''))
     check('kernel_quiet', (bad := re.findall(r'BUG: [^\n]*|Oops[^\n]*|blocked for more than (?:[3-9]\d|\d{3,}) seconds[^\n]*|Kernel panic[^\n]*|core DEAD[^\n]*', ring)),
           f'{len(bad)} lines' + (f', first: {bad[0][:140]}' if bad else ''))
+    # how long the VM had to wait for kvmhost's CPUs while a rule was measured
+    waits = jsonl(out / 'host-waits.jsonl')
+    for c in checks.values():
+        if 'time' in c and (during := [w for w in waits if c['time'][0] <= w['t'] <= c['time'][1] + 0.25]):
+            waited, ran = (sum(w[key] for w in during) for key in ('waited_ms', 'ran_ms'))
+            c['host'] = {'waited_percent': round(100 * waited / max(waited + ran, 1), 2), 'worst_ms': max(w['worst_ms'] for w in during)}
     # what the compositor with gpud in it holds, from its own log: at rest, halfway, and with everything closed
     rss = [int(kb) >> 10 for kb in re.findall(r'fe: beacon seq=\d+ up_ms=\d+ rss_kb=(\d+)', gpud)]
     first, last = (next((i for i, r in enumerate(stats) if r['t'] >= s['t']), 0) / max(len(stats), 1) for s in ((steps[0], steps[-1]) if steps else ({'t': 0}, {'t': 0})))
@@ -679,7 +793,7 @@ def judge(out):
 
 def show(verdict, out):
     for name, c in verdict['checks'].items():
-        print(f"{'ok  ' if c['passed'] else 'FAIL'} {RULES[name]}: {c['seen']}")
+        print(f"{'ok  ' if c['passed'] else 'FAIL'} {RULES[name]}: {c['seen']}" + (f" [the VM waited for CPUs: {c['host']['waited_percent']} %, at once {c['host']['worst_ms']} ms]" if 'host' in c else ''))
     print(f"     compositor with gpud: {' MiB, '.join(map(str, verdict['compositor_mib']))} MiB resident at rest, halfway and at the end")
     print(f"\n{'PASS' if verdict['passed'] else 'FAIL'}: {verdict['steps']} steps in {verdict['seconds']} s; evidence in {out}")
     host = Path(out) / 'host.json'
@@ -694,10 +808,10 @@ def write_result(path, a, checks, evidence, broken):
     result = 'fail' if 'fail' in said.values() else 'none' if 'none' in said.values() or BED_REV == WORKING else 'pass'
     Path(path).write_text(json.dumps({
         'format': 1, 'profile': PROFILE, 'kernel': a.core, 'frontend': a.frontend, 'usbipd': a.usbipd, 'launcher': a.launcher, 'testbed': BED_REV, 'date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'result': result,
-        'checks': said, 'seen': {name: str(c['seen']) for name, c in checks.items()} | ({'broken': broken} if broken else {}), 'evidence': [str(e) for e in evidence],
+        'not_covered': NOT_COVERED, 'checks': said, 'seen': {name: str(c['seen']) for name, c in checks.items()} | ({'broken': broken} if broken else {}), 'evidence': [str(e) for e in evidence],
     }, indent=1) + '\n')
     print(f'\n{"NO RESULT" if result == "none" else result.upper()}: ' + (', '.join(f'{n} {v}' for n, v in said.items() if v != 'pass') or 'every rule') +
-          (f'\nTHE CHECK DID NOT WORK: {broken}' if broken else '') + f'\n{path}')
+          (f'\nTHE CHECK DID NOT WORK: {broken}' if broken else '') + f'\nNot covered: {NOT_COVERED}\n{path}')
     return {'pass': 0, 'fail': 1, 'none': 2}[result]
 
 
@@ -725,7 +839,7 @@ def main():
     if BED_REV != WORKING:
         atexit.register(shutil.rmtree, TREE, ignore_errors=True)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('action', nargs='?', choices=('run', 'judge', 'image'), default='run')
+    p.add_argument('action', nargs='?', choices=('run', 'judge', 'image', 'proton'), default='run')
     p.add_argument('path', nargs='?', help='judge: the evidence directory')
     for repo, what in (('frontend', 'ps5_wayland'), ('core', 'lkl-freebsd'), ('usbipd', 'inneros-usbipd'), ('launcher', 'InnerOS-Launcher (only written into the result, not tested)')):
         p.add_argument(f'--{repo}', default='HEAD', help=f'commit or tag of {what}')
@@ -748,6 +862,9 @@ def main():
         if a.action == 'image':
             make_image()
             return 0
+        if a.action == 'proton':
+            make_proton()
+            return 0
         if BED_REV == WORKING != a.testbed:
             from_commit(a.testbed)
         a.label = a.label or re.sub(r'[^A-Za-z0-9.-]+', '-', a.frontend) + ('' if PROFILE == 'profiled' else f'-{PROFILE}')
@@ -759,7 +876,7 @@ def main():
         checks, evidence, broken = {}, [], ''
         pieces = core, _, frontend, usbipd = prepare(a.core, a.frontend, a.usbipd)
         # nobody else's VM or test beside the game either
-        locks = take(('desk', 'build-vm', 'game', 'small') if 'game' in parts else ('desk',), VM_MIB, ROOM_MIB, FILES_MIB, lambda: vm_up(VM_MIB))
+        locks = take(('desk', 'build-vm', 'game', 'small') if TIMED & set(parts) else ('desk',), VM_MIB, ROOM_MIB, FILES_MIB, lambda: vm_up(VM_MIB))
         started = time.monotonic()
 
         def beside():

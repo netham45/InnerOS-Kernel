@@ -15,7 +15,10 @@ mesa)
     # the libraries carry their install path: they are built where they stay
     ln -sfn "$src" "$out/ps5_wayland"
     # Zink's scanout export and shader cache are compiled in as on the console.
-    TB_MESA_ARGS="-Dshader-cache=enabled -Dc_args=-DPS5WL_PS5_SCANOUT=1 -Dcpp_args=-DPS5WL_PS5_SCANOUT=1" sh "$tb/testbed/vm/mesa.sh" "$out"
+    cc -c -O2 -fPIC -Wall "$tb/testbed/desktop/vm/mesa_heap.c" -o "$out/heap.o" && ar rcs "$out/heap.a" "$out/heap.o"          # an archive: it is on the command line twice
+    heap="'$out/heap.a'$(printf ",'-Wl,--wrap=%s'" malloc calloc realloc reallocarray free posix_memalign aligned_alloc malloc_usable_size)"
+    TB_MESA_ARGS="-Dshader-cache=enabled -Dc_args=-DPS5WL_PS5_SCANOUT=1 -Dcpp_args=-DPS5WL_PS5_SCANOUT=1 -Dc_link_args=[$heap] -Dcpp_link_args=[$heap]" sh "$tb/testbed/vm/mesa.sh" "$out" ||
+        { tail -25 "$out/mesa/build/meson-logs/meson-log.txt"; exit 1; }
     cp "$out/mesa/src/src/vulkan/registry/vk.xml" "$out/mesa/install/vk.xml"
     cp "$out/mesa/src/include/GL/mesa_glinterop.h" "$out/mesa/install/include/GL/"
     mkdir -p "$out/layer-src"

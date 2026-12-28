@@ -23,12 +23,14 @@ WORK = OUT / 'bed-build'
 PREFIX = WORK / 'prefix'
 JOBS = os.cpu_count()
 sys.path.insert(0, str(TREE / 'deps'))
-# Console-only by nature, or replaced by testbed/desktop/bed: the core's loader and BOOT, sound, the process heap, the hang capture of a real GPU.
+# Console-only by nature, or replaced by testbed/desktop/bed: the core's loader and BOOT, sound, the hang capture of a real GPU.
 LEFT_OUT = {'src/session_ps5.c', 'src/session_ps5_sys.c', 'src/session_ps5_rammap.c', 'src/session_ps5_dumb.c', 'src/session_none.c', 'src/session_cmd.c',
-            'src/kernel_copy_sync.c', 'src/fd_census.c', 'src/audio/audio.c', 'src/backend/ps5/alloc_site.c', 'src/backend/ps5/thread_register.c',
+            'src/kernel_copy_sync.c', 'src/fd_census.c', 'src/audio/audio.c', 'src/backend/ps5/thread_register.c',
             'src/backend/ps5/fault.c', 'src/backend/ps5/power.c', 'src/backend/ps5/display_pipe.c', 'src/backend/ps5/mouse-stub.c',
-            'src/backend/ps5/mbus-stub.c', 'src/mmap_census.c', 'src/backend/ps5/keymap-gen.c', 'src/loop_errlog.c', '../common/ps5log/pf.c', '../common/ps5log/gasp.c', '../common/bigheap/ps5wl_heap_route.c',
+            'src/backend/ps5/mbus-stub.c', 'src/mmap_census.c', 'src/backend/ps5/keymap-gen.c', 'src/loop_errlog.c', '../common/ps5log/pf.c', '../common/ps5log/gasp.c',
             '../common/census/ps5wl_heap_account.c'}
+# Up to v0.1.368 the heap's census was always compiled in, and with it its count of mappings: bed/session.c has empty ones.
+OLD_CENSUS = '#if PS5WL_ALLOC_CENSUS' not in (TREE / 'compositor/src/backend/ps5/alloc_site.c').read_text()
 
 
 def run(argv, cwd=None, env=None, quiet=False):
@@ -44,9 +46,9 @@ def pkg_config(*argv):
     return shlex.split(run(['pkg-config', *argv], quiet=True))
 
 
-def meson(name, source, options, library=None):
+def meson(name, source, options, library=None, cross=True):
     build = WORK / name
-    run(['meson', 'setup', build, source, '--cross-file', WORK / 'bed.ini', f'--prefix={PREFIX}', '--libdir=lib', '--buildtype=release', '-Doptimization=2',
+    run(['meson', 'setup', build, source, *(['--cross-file', WORK / 'bed.ini'] if cross else []), f'--prefix={PREFIX}', '--libdir=lib', '--buildtype=release', '-Doptimization=2',
          '--default-library=static', '--wrap-mode=nodownload', *options])
     run(['meson', 'compile', '-C', build, '-j', JOBS, *([library] if library else [])])
     if library:
@@ -84,15 +86,14 @@ endian = 'little'
 needs_exe_wrapper = false
 ''')
 
-    wayland = pkg_config('--cflags', 'wayland-server', 'pixman-1', 'libdrm', 'xkbcommon')
     includes = [f'-I{p}' for p in (generated, BED, TREE / 'compositor/src', TREE / 'compositor/src/backend/ps5', TREE / 'common/ps5log', TREE / 'common/census',
                                    TREE / 'common/bigheap', TREE / 'common', TREE / 'gpu-server/include', TREE / 'gpu-server/vtest', HEADERS,
-                                   PREFIX / 'include/wlroots-0.20', '/usr/local/include/libepoll-shim', '/usr/local/include')]
+                                   PREFIX / 'include/wlroots-0.20', PREFIX / 'include', '/usr/local/include/libepoll-shim', '/usr/local/include')]
     defines = ['PS5WL_PS5=1', 'PS5WL_SESSION=1', 'PS5WL_OWN_LOOP=1', 'PS5WL_VIDEOOUT_ONLY=0', 'PS5WL_POWER=0', 'PS5WL_POWER_TRACE=0', 'PS5WL_TEST_SECONDS=0',
                'PS5WL_LOG_PORT=9530', 'PS5WL_RENDERER_DEFAULT="vulkan"', 'PS5WL_RADV_DEBUG=""', f'PS5WL_DATA_ROOT="{OUT}/data"', 'PS5WL_BUILD_VERSION="test-bed"',
                'PS5WL_BUILD_COMMIT=""', 'PS5WL_CORE_TAG="test-bed"', 'PS5WL_CORE_BLOB_SHA=""', 'PS5WL_MESA_CACHE_STATS=0', 'PS5WL_INPUT_CORRELATION=0',
                'PS5WL_ALLOC_CENSUS=0', 'PS5WL_PROCESS_ALLOC=0', 'PS5WL_LOG_VERBOSE=0', 'PS5WL_FLIP_TIMING=0', 'PS5WL_ZC_TRACE=0', 'PS5WL_DISPLAY_PIPE=0', 'PS5WL_LINEAR_PICTURES=1',
-               'PS5WL_PROFILE=0', f'PS5WL_PROFILING={PROFILING}', 'PS5WL_DONATE_MIB=1024', 'PS5WL_DONATE_EXTENT_MIB=1024', 'PS5WL_BOOT_RESERVE_MIB=192', 'WLR_USE_UNSTABLE', '__BSD_VISIBLE=1']
+               'PS5WL_PROFILE=0', f'BED_OLD_CENSUS={int(OLD_CENSUS)}', f'PS5WL_PROFILING={PROFILING}', 'PS5WL_DONATE_MIB=1024', 'PS5WL_DONATE_EXTENT_MIB=1024', 'PS5WL_BOOT_RESERVE_MIB=192', 'WLR_USE_UNSTABLE', '__BSD_VISIBLE=1']
     cc = ['cc', '-std=gnu11', '-O2', '-g', '-fPIC', '-w', *(f'-D{d}' for d in defines)]
 
     objects = WORK / 'o'
@@ -106,6 +107,11 @@ needs_exe_wrapper = false
             run(['patch', '--batch', '-p1', '-i', patch], cwd=sources / PINS[name]['source_dir'], quiet=True)
         return sources / PINS[name]['source_dir']
 
+    # Linked in, as on the console, so that it has the process heap too: wlroots resizes libwayland's arrays with its own realloc, and libwayland goes on with that block.
+    # A native build makes its own scanner; a cross build wants one of exactly its version.
+    shutil.copy(TREE / 'deps/ps5/shim/include/ps5wl_log_buffer.h', generated)
+    meson('wayland', patched('wayland', 'deps/ps5/patches/wayland'), ['-Dtests=false', '-Ddocumentation=false', '-Dlibraries=true', f'-Dc_args=-I{generated}'], cross=False)
+    wayland = pkg_config('--cflags', 'wayland-server', 'pixman-1', 'libdrm', 'xkbcommon')
     wlroots = patched('wlroots', 'deps/ps5/patches/wlroots')
     run([*cc, *includes, f'-I{wlroots}/include', *wayland, '-c', BED / 'sony.c', '-o', objects / 'sony.o'])
     run(['ar', 'rcs', PREFIX / 'lib/libbed-sony.a', objects / 'sony.o'])
@@ -140,9 +146,11 @@ needs_exe_wrapper = false
     if failed:
         sys.exit('these compositor sources do not compile for the test bed:\n' + '\n'.join(failed))
     exported = re.findall(r"--export-dynamic-symbol=(\w+)", (TREE / 'compositor/meson.build').read_text())
+    # the process heap, as on the console; Mesa's share: pieces.sh
+    wrapped = ['wl_display_terminate', 'ps5log_emergency_write', *re.findall(r"--wrap=(\w*alloc|free|\w*memalign|malloc_usable_size)'", build_file), *(('mmap', 'munmap') if OLD_CENSUS else ())]
     run(['c++', '-o', OUT / 'compositor', *(o for _, o, _, _ in results), PREFIX / 'lib/libwlroots-0.20.a', PREFIX / 'lib/libps5wl-gpud.a', PREFIX / 'lib/libbed-sony.a',
-         '-Wl,--wrap=wl_display_terminate', '-Wl,--error-limit=0', *(f'-Wl,--export-dynamic-symbol={s}' for s in dict.fromkeys(exported)), '-Wl,--defsym=__image_start=__executable_start', f'-L{MESA}/lib', '-lEGL', '-lGL', '-L/usr/local/lib', '-lepoll-shim',
-         *pkg_config('--libs', 'wayland-client', 'wayland-server', 'xkbcommon', 'pixman-1', 'libdrm', 'epoxy', 'egl', 'gl'), f'-Wl,-rpath,{MESA}/lib', '-lpthread', '-lstdthreads', '-lm', '-lutil'])
+         PREFIX / 'lib/libwayland-server.a', PREFIX / 'lib/libwayland-client.a', *(f'-Wl,--wrap={s}' for s in dict.fromkeys(wrapped)), '-Wl,--error-limit=0', *(f'-Wl,--export-dynamic-symbol={s}' for s in dict.fromkeys(exported)), '-Wl,--defsym=__image_start=__executable_start', f'-L{MESA}/lib', '-lEGL', '-lGL', '-L/usr/local/lib', '-lepoll-shim', '-lffi',
+         *pkg_config('--libs', 'xkbcommon', 'pixman-1', 'libdrm', 'epoxy', 'egl', 'gl'), f'-Wl,-rpath,{MESA}/lib', '-lpthread', '-lstdthreads', '-lm', '-lutil'])
     print('BED_COMPOSITOR_OK')
 
 

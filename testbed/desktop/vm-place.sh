@@ -15,8 +15,9 @@ exec 7>> "/root/lanes/slot$slot.lock"; flock 7
 exec 8>> "/root/lanes/$lock.lock"
 while :; do
     until fits; do sleep 5; done
+    flock -s /root/lanes/first.lock true    # a desktop run that waits for this lock goes first: it holds first.lock meanwhile
     flock 8
-    fits && break
+    fits && flock -sn /root/lanes/first.lock true && break
     flock -u 8
 done
 trap gone EXIT; trap 'exit 143' TERM HUP; trap 'exit 130' INT

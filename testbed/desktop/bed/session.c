@@ -4,10 +4,12 @@
  *     address, and /dev/mem maps those;
  *   - says when gpud is ready for the guest ($BED_READY appears) and learns when the guest is gone ($BED_HALTED appears).
  *   - hands controllers to the core: on FreeBSD its interface belongs to a process that attached to it, vm/pads.c ($BED_BRIDGE).
+ *   - leaves a core file when it crashed, for compositor-backtrace.txt: its own fatal handler only exits.
  * The rest answers "nothing": no core log, no diagnostics. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,6 +101,7 @@ static unsigned runs_live(void *opaque) { (void)opaque; return atomic_load(&wind
 static void runs_forget(void *opaque, void *token) { (void)runs_detach(opaque, token); }
 static void runs_released(void *opaque) { (void)opaque; }
 
+int ps5wl_host_heap_guest_begin(void);          /* the process heap goes on in the guest's pages (alloc_site.c) */
 static int bed_attach(void *ctx) { (void)ctx; return 0; }
 static int bed_boot(void *ctx)
 {
@@ -109,6 +112,7 @@ static int bed_boot(void *ctx)
     mem = open("/dev/mem", O_RDWR | O_CLOEXEC);
     if (mem < 0) return -errno;
     int rc = ps5wl_gpud_guest_enable(&guest, NULL);
+    if (!rc) rc = ps5wl_host_heap_guest_begin();
     if (!rc) rc = ps5wl_gpud_rammap_enable(&runs, NULL, UINT64_C(1) << 40);     /* physical addresses, not offsets into the guest's memory */
     wlr_log(rc ? WLR_ERROR : WLR_INFO, "bed: guest pages for gpud rc=%d", rc);
     const char *ready = getenv("BED_READY");
@@ -130,6 +134,31 @@ const struct ps5wl_session_ops *ps5wl_session_ops_default(void)
                                                  .halt = bed_halt, .detach = bed_detach};
     return &ops;
 }
+
+/* The first thing the fatal handler (safety.c) does is to write this line. */
+void __real_ps5log_emergency_write(const char *text, size_t bytes);
+void __wrap_ps5log_emergency_write(const char *text, size_t bytes);
+void __wrap_ps5log_emergency_write(const char *text, size_t bytes)
+{
+    static const char fatal[] = "ps5wl FATAL signal=";
+    __real_ps5log_emergency_write(text, bytes);
+    if (bytes < sizeof(fatal) || memcmp(text, fatal, sizeof(fatal) - 1)) return;
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, SIGABRT);
+    signal(SIGABRT, SIG_DFL);
+    pthread_sigmask(SIG_UNBLOCK, &one, NULL);
+    pthread_kill(pthread_self(), SIGABRT);
+}
+
+#if BED_OLD_CENSUS
+void ps5wl_mmap_census_add(void *address, size_t size, void *pc);
+void ps5wl_mmap_census_add(void *address, size_t size, void *pc) { (void)address; (void)size; (void)pc; }
+void ps5wl_mmap_census_remove(void *address, size_t size);
+void ps5wl_mmap_census_remove(void *address, size_t size) { (void)address; (void)size; }
+void ps5wl_heap_account_text(void (*emit)(void *, const char *), void *opaque, unsigned what);
+void ps5wl_heap_account_text(void (*emit)(void *, const char *), void *opaque, unsigned what) { (void)emit; (void)opaque; (void)what; }
+#endif
 
 int ps5wl_boot_errno;
 char ps5wl_boot_error[512];

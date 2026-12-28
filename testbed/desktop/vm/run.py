@@ -24,7 +24,9 @@ import traceback
 from pathlib import Path
 
 import drive
+import frames
 import game
+import proton
 from drive import (ALT, CONFIG, CTL, ESC, META, SERVER, SSH, TAB, USER, W, Dead, app, cursor, differs, guest, keys, lit, memory, mode, picture, sh, spawn, step,
                    wait_for, waiting, zoom_in, zoom_out)
 from vulkan_windows import PLACE, cube, look, place
@@ -34,9 +36,10 @@ TB = drive.TB
 rows, lock = {}, threading.Lock()
 
 
-def row(name, passed, seen):
+def row(name, passed, seen, since=None, until=None):
+    """`since` and `until`: when it was measured, for the rules whose result depends on how fast this machine is."""
     with lock:
-        rows[name] = {'passed': bool(passed), 'seen': seen if isinstance(seen, str) else json.dumps(seen)}
+        rows[name] = {'passed': bool(passed), 'seen': seen if isinstance(seen, str) else json.dumps(seen), **({'time': [round(since, 2), round(until or time.time(), 2)]} if since else {})}
         (TOP / 'rows.json').write_text(json.dumps(rows, indent=1))
         print(json.dumps({'row': name, **rows[name]}), flush=True)
 
@@ -44,8 +47,9 @@ def row(name, passed, seen):
 def beside(name, work):
     """A part that runs beside the others. Whatever goes wrong in it fails its rule, not the run."""
     def body():
+        since = time.time()
         try:
-            row(name, *work())
+            row(name, *work(), since)
         except Exception:
             row(name, False, traceback.format_exc()[-600:])
     thread = threading.Thread(target=body, daemon=True)
@@ -117,11 +121,20 @@ def up(disk, load):
     threading.Thread(target=drive.sampler, daemon=True).start()
     start = time.monotonic()
     drive.boot(disk, load)
-    wait_for('guest ssh', lambda: guest('true', 15) is not None, 240, 1)
+
+    def with_compositor(test):
+        if drive.children['compositor'].poll() is not None:
+            raise Dead('the compositor ended while Linux started')
+        return test()
+    wait_for('guest ssh', lambda: with_compositor(lambda: guest('true', 15) is not None), 240, 1)
     asked = time.time()
     guest_time = float(sh([*SSH, 'date +%s.%N'], timeout=20, check=True).stdout)
-    wait_for('the desktop', lambda: (shot := picture()) and lit(shot) > 0.8, 240, 1)
-    return {'desktop_s': round(time.monotonic() - start, 1), 'clock_off_s': round(max(asked - guest_time, guest_time - time.time(), 0), 2)}
+    whole = lambda: (shot := picture()) and lit(shot) > 0.8
+    wait_for('the panel', lambda: with_compositor(lambda: (shot := picture()) and lit(shot) > 0.02 and guest('pgrep -u 1000 -x plasmashell', 15) is not None), 240, 1)
+    end = time.monotonic() + 120
+    while not (wallpaper := bool(with_compositor(whole))) and time.monotonic() < end:
+        time.sleep(1)
+    return {'desktop_s': round(time.monotonic() - start, 1), 'clock_off_s': round(max(asked - guest_time, guest_time - time.time(), 0), 2), 'wallpaper': wallpaper}
 
 
 def freeze():
@@ -410,12 +423,22 @@ print(*found)
 '''
 
 
-def way_to_display():
+def pieces():
+    """What PIECES counts, or [0, 0] and what it said instead."""
+    width, height = (int(n) for n in CONFIG['display'].split('x'))
+    size = -(-(-(-width // 128) * -(-height // 128) * 65536) // (2 << 20)) * 512
+    out = root(f'python3 -c {shlex.quote(PIECES)} {size}', 60) or 'no answer'
+    return ([int(n) for n in out.split()], '') if re.fullmatch(r'\d+ \d+\s*', out) else ([0, 0], f' ({out[-200:]})')
+
+
+def way_to_display(before=None, after=0):
     """Whether the fullscreen game's pictures go to the display themselves within 15 s, and go on doing so for 3 s: the compositor's log has a line
-    for every change, composited and why. A new image is registered with the display first, so its first frames are composited."""
+    for every change, composited and why. A new image is registered with the display first, so its first frames are composited.
+    `before`: how many images in one piece there were before the game, for one so small that its own may lie in the areas. `after`: how long the log was then:
+    the desktop's own pictures go to the display themselves, too."""
     end, since, way = time.monotonic() + 15, None, 'unknown'
     while time.monotonic() < end:
-        lines = re.findall(r'scanout path=([^\n]*) commit=(\d+)', (drive.RUN / 'gpud.log').read_text(errors='replace'))[-1:]
+        lines = re.findall(r'scanout path=([^\n]*) commit=(\d+)', (drive.RUN / 'gpud.log').read_bytes()[after:].decode(errors='replace'))[-1:]
         way, commit = lines[0] if lines else ('unknown', None)
         if way != 'direct':
             since = None
@@ -423,11 +446,9 @@ def way_to_display():
             since = commit, time.monotonic()
         elif time.monotonic() - since[1] >= 3:
             # the test bed maps a scattered image as one, too: the guest says whether it really is one
-            width, height = (int(n) for n in CONFIG['display'].split('x'))
-            size = -(-(-(-width // 128) * -(-height // 128) * 65536) // (2 << 20)) * 512
-            out = root(f'python3 -c {shlex.quote(PIECES)} {size}', 60) or 'no answer'
-            areas, places = (int(n) for n in out.split()) if re.fullmatch(r'\d+ \d+\s*', out) else (0, 0)
-            return places >= 3, f'direct; screen images in one piece: {places} of games, {areas} in the areas' + ('' if places + areas else f' ({out[-200:]})')
+            (areas, places), wrong = pieces()
+            own = places if before is None else areas + places - before
+            return own >= 3, f'direct; screen images in one piece: {places} of games, {areas} in the areas' + ('' if before is None else f', {before} before it') + wrong
         time.sleep(0.2)
     return False, f'{way}, or not for 3 s'
 
@@ -474,6 +495,7 @@ class Game:
 
     def __init__(self):
         want = game.wanted()
+        self.began = self.loaded = time.time()
         guest('rm -f game/play.jsonl; systemd-run --user --quiet --collect --unit=dg-game --working-directory=$HOME/game -E WAYLAND_DISPLAY -E DISPLAY -E XAUTHORITY '
               f'sh -c "./game_load play $HOME/game-files {want["gpu"]} {want["own"]} {want["read"]} {game.LEVELS} {game.BUFFERS} > play.jsonl; echo exit \\$? >> play.jsonl"')
         self.own, self.want = want['own'], want['gpu']
@@ -486,10 +508,11 @@ class Game:
         while time.monotonic() < end:
             out = self.said()
             if f'"level": {n},' in out or 'exit ' in out or '"error"' in out:
+                self.loaded = time.time() if n == 0 else self.loaded
                 return
             time.sleep(1)
 
-    def judge(self):
+    def judge(self, ended):
         """After its end: the first level, then all the others."""
         out = self.said()
         (TOP / 'play.jsonl').write_text(out)
@@ -503,12 +526,12 @@ class Game:
         bad = over('game_level', first)
         if self.want >= 4900 and first['told_mib'] < 4900:                    # what the console's game took at least
             bad.append(f'the game was told {first["told_mib"]} MiB of graphics memory: too little for it')
-        row('game_level', done and not bad, {'too much': bad, **first})
+        row('game_level', done and not bad, {'too much': bad, **first}, self.began, self.loaded)
         seen = {'levels': len(levels), 'seconds': round(sum(r.get('seconds', 1e9) for r in rest) / len(rest), 2), 'slowest_buffer_ms': max((r.get('slowest_buffer_ms', 1e9) for r in rest)),
                 'read_again_percent': max(r.get('read_again_percent', 1e9) for r in rest), 'pswpin': sum(r.get('pswpin', 0) for r in rest), 'pswpout': sum(r.get('pswpout', 0) for r in rest),
                 **{k: end.get(k) for k in ('frames', 'late_frames', 'worst_frame_ms', 'freeze_ms', 'wrong', 'refused')}}
         bad = over('game_changes', seen)                    # late frames: check.py, which knows when the software driver was compiling
-        row('game_changes', done and not bad, {'too much': bad, **seen})
+        row('game_changes', done and not bad, {'too much': bad, **seen}, self.loaded, ended)
 
 
 def refresh(hz):
@@ -549,7 +572,7 @@ def desktop():
 
 def after_game(play, before):
     """The game quits: its memory is there within a second, a bigger program gets all of it, and the desktop's programs come back."""
-    start = time.monotonic()
+    start, quit_at = time.monotonic(), time.time()
     guest('pkill -TERM -x game_load; while pgrep -x game_load >/dev/null; do sleep 0.05; done; true', 60)
     ended = time.monotonic()
     lost = before
@@ -557,10 +580,10 @@ def after_game(play, before):
         lost = (before - memory().get('MemAvailable', 0)) >> 10
         if lost < 128:
             break
-    row('memory_back', lost < 128, f'{lost} MiB missing 1 s after the game ended (it took {ended - start:.1f} s to quit)')
-    play.judge()
+    row('memory_back', lost < 128, f'{lost} MiB missing 1 s after the game ended (it took {ended - start:.1f} s to quit)', quit_at)
+    play.judge(quit_at)
 
-    holder = {}
+    holder, since = {}, time.time()
     thread = threading.Thread(target=lambda: holder.update(out=guest(f'cd game && timeout 200 ./game_load big 0 {play.own} 15; echo "exit $?"', 230) or 'no answer'))
     thread.start()
     time.sleep(12)
@@ -572,9 +595,10 @@ def after_game(play, before):
     out = holder['out'].strip()
     seen = (game.rows(out) or [{}])[-1]
     bad = over('game_memory', seen) + ([] if smooth is not None and smooth <= 2 else [f'the menu opened after {smooth} s'])
-    row('game_memory', out.endswith('exit 0') and not bad, {'too much': bad, 'menu_s': smooth, 'menu_at': round(pressed, 1), **seen} if seen else out[-300:])
+    row('game_memory', out.endswith('exit 0') and not bad, {'too much': bad, 'menu_s': smooth, 'menu_at': round(pressed, 1), **seen} if seen else out[-300:], since)
+    since = time.time()
     back = [answers(lambda: keys(ALT, TAB)) for _ in range(2)]
-    row('programs_back', None not in back and max(back) <= 2, f'switching to them took {back} s')
+    row('programs_back', None not in back and max(back) <= 2, f'switching to them took {back} s', since)
 
 
 # ---- closing ------------------------------------------------------------------------------------------------------------------
@@ -633,6 +657,11 @@ def power_off():
     row('power_off', alive and not bad, '; '.join(bad) or f'Linux was off after {off} s, everything stopped in {took} s' + ('' if alive else ', but the compositor was gone before'))
 
 
+# the compositor's heap when it crashed (common/bigheap, gpu-server/core/gpud_guest.c, compositor's alloc_site.c)
+HEAP = ('arena_present', 'arena_busy', 'arena_used', 'arena_wanted', 'arena_demand', 'mapped_bytes', 'arena_given_at', *(f'heaps[{n}].st_{what}' for n in range(3) for what in ('mapped', 'live')),
+        'slabs[0].span_bytes', 'slabs[1].span_bytes')
+
+
 # ---- the run --------------------------------------------------------------------------------------------------------------------
 def main():
     outcome = {'started': time.time()}
@@ -652,10 +681,11 @@ def main():
         if killed:
             row('launch_again', True, {'first': killed, 'second': seen})
         row('clock', max(clocks) <= 1, f'{clocks} s off when the guest first answered')
+        row('wallpaper', all(s['wallpaper'] for s in (killed, seen) if s), 'on the picture' if seen['wallpaper'] else 'most of the desktop is still black after 2 minutes')
         outcome['ssh_s'] = seen['desktop_s']
         step('desktop at rest', lambda: None, changes=False)
         others = []
-        for tool in ('gpu_pick', 'gpu_killed', 'game_load'):
+        for tool in ('gpu_pick', 'gpu_killed', 'game_load', 'shader_rebuild'):
             with open(f'/root/{tool}', 'rb') as f:
                 subprocess.run([*SSH, f'mkdir -p game game-files && cat > game/{tool} && chmod +x game/{tool}'], stdin=f, timeout=60, check=True)
         root('mount -o ro /dev/vdc /home/bazzite/game-files')
@@ -667,7 +697,22 @@ def main():
         if 'windows' in PARTS:
             row('vulkan_windows', *windows())
         if 'killed' in PARTS:
-            row('killed_program', *killed_waiting())
+            since = time.time()
+            row('killed_program', *killed_waiting(), since)
+        if 'frames' in PARTS:
+            (TOP / 'frames.json').write_text(json.dumps(frames.run(CONFIG['small'], CONFIG['display'], refresh)))
+        if 'proton' in PARTS:
+            since = time.time()
+            for rule, (passed, seen) in proton.start(root, pieces, way_to_display).items():
+                row(rule, passed, seen, since)
+            # last: a compositor that ends here must not take the others' verdicts with it
+            since = time.time()
+            out = (guest('cd game && { while sleep 1; do date +%s; cat /proc/meminfo; done > meminfo.txt & }; timeout 150 ./shader_rebuild ' + str(CONFIG['guest_mib'] * 1200 // 10240) +
+                         '; echo "exit $?"; kill %1', 170) or 'no answer').strip()
+            (TOP / 'meminfo-rebuild.txt').write_text(guest('cat game/meminfo.txt', 20) or 'no answer')
+            row('shader_rebuild', out.endswith('exit 0'), out, since)
+            if not out.endswith('exit 0') and 'ps5wl FATAL' in (TOP / 'gpud.log').read_text(errors='replace'):
+                raise Dead('the compositor ended while shaders were built')
         step('open Konsole', app('konsole', "konsole -e bash -c 'while :; do date +%T.%N; ls -la --color /usr/bin | head -40; sleep 0.3; done'"), settle=2)
         step('open Dolphin', app('dolphin', 'dolphin /usr/share'), settle=2)
         if 'game' in PARTS:
@@ -730,7 +775,7 @@ def main():
             sh([CTL, 'halt'], timeout=300)
             sh(['kldunload', 'lkl_loader'], timeout=120)
             for core in TOP.glob('**/*.core'):              # the compositor crashed: where, in every thread
-                bt = sh(['lldb', '-b', '-c', str(core), '-o', 'bt', '-o', 'thread backtrace all', str(drive.FRONTEND / 'compositor')], timeout=300)
+                bt = sh(['lldb', '-b', '-c', str(core), *(word for name in HEAP for word in ('-o', f'p {name}')), '-o', 'bt', '-o', 'thread backtrace all', str(drive.FRONTEND / 'compositor')], timeout=300)
                 (TOP / 'compositor-backtrace.txt').write_text(bt.stdout + bt.stderr)
             (TOP / 'vm-kernel.txt').write_text(sh(['dmesg']).stdout[-20000:])
             outcome['seconds'] = round(time.time() - outcome['started'], 1)
