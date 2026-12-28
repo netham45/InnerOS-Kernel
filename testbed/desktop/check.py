@@ -667,6 +667,7 @@ def old_frames(text):
                 faults.append([float(at), program, number, before, f'{what} from {"our" if int(slot) < 3 else "a guest"} buffer {slot}'])
             elif what == 'changed' and number > before:
                 faults.append([float(at), program, number, before, f'drawn while buffer {slot} was on the screen'])
+                continue                        # one fault: the pictures after it are not older than those shown before it
             highest[program] = max(before, number)
     return faults, read
 
@@ -772,7 +773,13 @@ def judge(out):
         faults, read = ([entry for session in shown for entry in session[n]] for n in (0, 1))
         numbers = {what: sum(start <= at <= end for at, _ in read) for what, start, end in json.loads(text('frames.json'))}
         blind = [what for what, n in numbers.items() if n < 10]
+        # When an X11 window changes its size, stock Xwayland gives its program all buffers back at once, also the one still on the screen (xwl_present_flips_stop):
+        # it may draw into that one, once for each change. The core answered no frame early there (run 20261227T214403-q-cost-1).
+        resized = [(start, end) for what, start, end in json.loads(text('frames.json')) if 'X11' in what or what.startswith('fullscreen, ')]
+        xwayland = [f for start, end in resized for f in [f for f in faults if 'drawn while' in f[4] and start <= f[0] <= end][:1]]
+        faults = [f for f in faults if f not in xwayland]
         check('stale_frame', faults or blind, f'{len(faults)} old frames in {len(read)} numbers read' + (f', first: {faults[:4]}' if faults else '') +
+              (f"; {len(xwayland)} drawn on the screen by Xwayland's early release when a window changed its size" if xwayland else '') +
               (f'; nothing to judge in: {blind}' if blind else f'; at least {min(numbers.values())} in each of {len(numbers)} ways to show them'))
     dumps = [line for line in text('guest-coredumps.txt').splitlines() if re.search(r'SIG[A-Z]+', line)]
     crashes = re.findall(r'GPU process exited unexpectedly[^\n]*|context lost via Skia OOM|Renderer process crashed[^\n]*', journal)
