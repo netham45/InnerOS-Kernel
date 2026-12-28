@@ -137,7 +137,11 @@ def copies(way):
     """`way`, and three seconds more of the fullscreen game's frames, counted: none may be copied. Two places do that. Our compositor draws a picture that the
     display can't take, and says so. Xwayland copies a frame into a picture of its own unless the game's window has exactly the size of the game's picture;
     then KWin puts Xwayland's picture on the display (a virgl texture), and the count of the game's own there (Venus blobs) stands still."""
-    log = drive.RUN / 'gpud.log'
+    log, own, end = drive.RUN / 'gpud.log', lambda: (drive.gpu_stats() or {}).get('sc_blob_binds', 0), time.monotonic() + 15
+    # until now the desktop's pictures may have been the direct ones. Each of the game's images is drawn once more when it comes first, while the display takes it.
+    start = own()
+    while own() < start + 20 and time.monotonic() < end:
+        time.sleep(0.2)
     after, first = log.stat().st_size, drive.gpu_stats()
     time.sleep(3)
     last = drive.gpu_stats()
