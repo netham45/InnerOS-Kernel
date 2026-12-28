@@ -88,7 +88,7 @@ shmem helper as its page array (mmap / vmap / sg table / put_pages work unchange
 ## Presenter wire v1 (core = client in core/dev/dev_gpu_wl.c, compositor = WineVenus; agreed)
 One fd-less private global `ps5_zc_scanout` (version 1) on the existing Wayland socket; absent => the SET_SCANOUT of a virgl resource fails (no wl_shm fallback).
 * `ps5_zc_scanout.create_image(new_id image, u32 handle_lo, u32 handle_hi, u32 width, u32 height, array<u32> desc)`: desc = the server's export words AFTER the handle (at most 62 words), opaque to the core; width/
-  height = the scanout rect: the image's first pixels when the image is larger (a framebuffer that reaches over the display's edge); desc has the image's own size. Compositor errors come back asynchronously as `failed`.
+  height = the scanout rect. Compositor errors come back asynchronously as `failed`.
 * `ps5_zc_image.present(u32 seq, int x, int y, int w, int h)`: the image holds the final frame `seq` (GPU fences retired); damage in scanout coordinates; the core then sends `wl_surface.commit` (no attach, no
   frame callback on this route). One frame in flight: no second present before `done`. `destroy` after the core's SCANOUT_RELEASE.
   If the core cannot allocate a `destroy` request or sending it fails, it closes
