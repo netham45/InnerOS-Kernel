@@ -8,8 +8,7 @@
  *   game   what Borderlands 4 did on the console: a game with half as much memory again as there is, that goes about its world and comes back to places after seconds or
  *          minutes, while the desktop's programs are idle.  Its pages stay in memory: little is read from the disk, and most of what is read along is used.
  *   fill   a program fills twice the memory there is as fast as it can, from four threads, while an idle one is in memory: swap has room for all of it.  Nothing is killed, no
- *          thread stands still, and every page comes back as it was.  Then once more, and the disk answers nothing for 20 seconds: the program waits, and lives.  Memory is full of
- *          compressed pages afterwards, and looking at all of them again takes up to ten minutes on a busy host: there it looks at one page in 16.
+ *          thread stands still, and every page comes back as it was.  Then once more, and the disk answers nothing for 20 seconds: the program waits, and lives.
  *   race   programs use their pages while these are on their way to the disk and back, and the disk is taken away and added again meanwhile.
  */
 #define _GNU_SOURCE
@@ -377,7 +376,7 @@ static void game(void)
 
 #define FILL (1024 * MIB)
 #define FILLERS 4
-#define FILL_STALL_MS 2000	/* 0.1 to 0.7 s, by how busy the host is */
+#define FILL_STALL_MS 500
 #define DISK_STOPS_S 20
 
 static struct {
@@ -386,7 +385,6 @@ static struct {
 } *filled;	/* shared with the program that fills: it may be killed */
 
 static uint64_t *fill_at;
-static size_t look_every = 1;
 
 /* /dev/dm-0 is the disk; DM_SUSPEND_FLAG: it takes requests and answers none until it is called without. */
 static void disk_control(unsigned long what, unsigned flags)
@@ -430,7 +428,7 @@ static void *filler(void *arg)
 			filled[me].longest = filled[me].end - t;
 		fill(m + i * WORDS, (me << 40) + i);
 	}
-	for (size_t i = 0; i < n; i += look_every)
+	for (size_t i = 0; i < n; i++)
 		filled[me].bad += !right(m + i * WORDS, (me << 40) + i);
 	return NULL;
 }
@@ -439,12 +437,11 @@ static void fill_fast(int disk_stops)
 {
 	uint64_t *idle = program(64 * MIB, 1ull << 48);
 	const long killed = number("/proc/vmstat", "oom_kill ", 0);
-	double longest = 0, start = now(), took = 0, ended;
+	double longest = 0, start = now(), took = 0;
 	size_t bad = 0;
 	int status = -1;
 	pid_t pid;
 
-	look_every = disk_stops ? 16 : 1;
 	filled = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	CHECK(filled != MAP_FAILED);
 	pid = fork();
@@ -469,13 +466,12 @@ static void fill_fast(int disk_stops)
 		disk_control(DM_DEV_SUSPEND, 0);
 	}
 	CHECK(waitpid(pid, &status, 0) == pid);
-	ended = now() - start;
 	for (int i = 0; i < FILLERS; i++) {
 		bad += filled[i].bad;
 		longest = filled[i].longest > longest ? filled[i].longest : longest;
 		took = filled[i].end - start > took ? filled[i].end - start : took;
 	}
-	printf("RESULT fill%s: s=%.1f looked_s=%.1f longest_stall_ms=%.0f wrong=%zu killed=%ld swapped_out_mib=%ld\n", disk_stops ? ", the disk stops" : "", took, ended - took, longest * 1000, bad,
+	printf("RESULT fill%s: s=%.1f longest_stall_ms=%.0f wrong=%zu killed=%ld swapped_out_mib=%ld\n", disk_stops ? ", the disk stops" : "", took, longest * 1000, bad,
 	       number("/proc/vmstat", "oom_kill ", 0) - killed, number("/proc/vmstat", "pswpout ", 0) / 256);
 	CHECK(status == 0);
 	CHECK(number("/proc/vmstat", "oom_kill ", 0) == killed);

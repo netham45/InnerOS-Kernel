@@ -2149,29 +2149,26 @@ static void zram_wb_worker(struct work_struct *work)
 
 /*
  * Reclaim finds nothing more and Linux is about to kill a program, but there are compressed pages the disk has room for: they go now, and the thread waits until a page is free.
- * However long the disk takes, the program lives.  It is killed if a whole pass moved nothing: that is also so if programs' pages are free, but the kernel's or a large block
- * is wanted, which no page that goes makes.
+ * However long the disk takes, the program lives.  It is killed if a whole pass moved nothing.
  */
 static int zram_wb_oom(struct notifier_block *nb, unsigned long unused, void *freed)
 {
 	struct zram *zram = container_of(nb, struct zram, wb_oom);
+	const u64 before = atomic64_read(&zram->stats.bd_writes);
 	unsigned long asked;
-	u64 writes;
-	long left;
 
-	if (!atomic64_read(&zram->stats.compr_data_size) || !swap_disk_slots())
-		return NOTIFY_OK;
-	asked = zram->wb_asked + 1;	/* under oom_lock, as wb_oom_writes */
-	WRITE_ONCE(zram->wb_wanted, jiffies);
-	WRITE_ONCE(zram->wb_asked, asked);
-	queue_work(zram_wb_wq, &zram->wb_work);
-	left = wait_event_timeout(zram->wb_oom_wait, READ_ONCE(zram->wb_done) == asked ||
-				  (user_pages_after_reclaim() && atomic64_read(&zram->stats.bd_writes) != zram->wb_oom_writes), HZ);
-	writes = atomic64_read(&zram->stats.bd_writes);
-	/* !left: the disk has not answered yet */
-	if (!left || writes != zram->wb_oom_writes)
-		*(unsigned long *)freed += 1;
-	zram->wb_oom_writes = writes;
+	if (!user_pages_above(WMARK_MIN)) {
+		if (!atomic64_read(&zram->stats.compr_data_size) || !swap_disk_slots())
+			return NOTIFY_OK;
+		asked = zram->wb_asked + 1;	/* under oom_lock */
+		WRITE_ONCE(zram->wb_wanted, jiffies);
+		WRITE_ONCE(zram->wb_asked, asked);
+		queue_work(zram_wb_wq, &zram->wb_work);
+		if (wait_event_timeout(zram->wb_oom_wait, user_pages_above(WMARK_MIN) || READ_ONCE(zram->wb_done) == asked, HZ) &&
+		    !user_pages_above(WMARK_MIN) && atomic64_read(&zram->stats.bd_writes) == before)
+			return NOTIFY_OK;
+	}
+	*(unsigned long *)freed += 1;
 	return NOTIFY_OK;
 }
 
