@@ -44,6 +44,19 @@ static void put(ID3D11DeviceContext *context, ID3D11Buffer *buffer, uint32_t fir
     ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)buffer, 0);
 }
 
+/* The GPU has done everything so far. The seconds that took. */
+static double finish(ID3D11DeviceContext *context, ID3D11Query *event)
+{
+    const double from = now();
+    HRESULT hr;
+
+    ID3D11DeviceContext_End(context, (ID3D11Asynchronous *)event);
+    while ((hr = ID3D11DeviceContext_GetData(context, (ID3D11Asynchronous *)event, NULL, 0, 0)) == S_FALSE)
+        Sleep(1);
+    need(hr, "GetData");
+    return now() - from;
+}
+
 int main(int argc, char **argv)
 {
     unsigned width, height, frame, wrong = 0, checked = 0;
@@ -134,6 +147,10 @@ int main(int argc, char **argv)
     ID3D11RasterizerState *both;
     need(ID3D11Device_CreateRasterizerState(device, &sides, &both), "a rasterizer state");
     ID3D11DeviceContext_RSSetState(context, both);
+    const D3D11_QUERY_DESC done = {.Query = D3D11_QUERY_EVENT};
+    ID3D11Query *event;
+    double longest = 0;
+    need(ID3D11Device_CreateQuery(device, &done, &event), "an event");
     ID3D11DeviceContext_IASetPrimitiveTopology(context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_VSSetShader(context, corners, NULL, 0);
     ID3D11DeviceContext_VSSetConstantBuffers(context, 0, 1, buffers);
@@ -164,6 +181,11 @@ int main(int argc, char **argv)
                 ID3D11DeviceContext_PSSetShader(context, behind ? hidden : shaders[cell], NULL, 0);
                 ID3D11DeviceContext_Draw(context, 3, 0);
             }
+            /* The bed's GPU is the CPU: it compiles all shaders in the first frame, 3 to 5.5 s in one submission, and DXVK takes 5 s for a lost GPU. */
+            if (frame == 0 && cell % 8 == 7) {
+                const double took = finish(context, event);
+                longest = took > longest ? took : longest;
+            }
         }
         ID3D11DeviceContext_OMSetRenderTargets(context, 1, &screen_view, NULL);
         ID3D11DeviceContext_RSSetViewports(context, 1, &whole);
@@ -181,6 +203,6 @@ int main(int argc, char **argv)
         need(IDXGISwapChain1_Present(swapchain, 1, 0), "Present");
     }
     need(ID3D11Device_GetDeviceRemovedReason(device), "the device was lost");
-    say("{\"done\": true, \"frames\": %u, \"seconds\": %.1f, \"checked\": %u, \"wrong\": %u}", frame, now() - shown, checked, wrong);
+    say("{\"done\": true, \"frames\": %u, \"seconds\": %.1f, \"longest_start_s\": %.2f, \"checked\": %u, \"wrong\": %u}", frame, now() - shown, longest, checked, wrong);
     return wrong != 0;
 }
