@@ -2,6 +2,9 @@
 the display, KWin's pictures drawn by our compositor (in the smaller mode), 120 Hz, and each program fullscreen, also over a change of the mode. bed/sony.c writes
 down the numbers of every picture the display shows (stamps.log); check.py judges them for the whole run, with those of the game's own window.
 
+In one part another program builds a new shader for each of its frames. KWin's drawing waits for that program's; a window whose next frame got past both
+would show it too early, and go back to the frame before.
+
 One window changes only three times a second beside the fast ones: a screen buffer that KWin repaints from a wrong history shows its old number again."""
 import time
 
@@ -13,6 +16,8 @@ WINDOWS = (('frames a', 'OpenGL on Wayland', 'frames wayland 0', (1000, 60)),
            ('frames b', 'OpenGL on X11', 'frames x11 0', (1000, 380)),
            ('frames c', 'OpenGL on Wayland, slow', 'frames wayland 333', (1000, 700)),
            ('frames d', 'Vulkan on X11', 'show', (100, 60)))
+BUILDER = ('frames e', 'OpenGL on Wayland, builds shaders', 'frames wayland 0', (100, 380))
+BUILD_MS = 60                               # each of its shaders
 PLACE = '''cat > /tmp/dg-frames.js <<'J'
 const at = {PLACES};
 for (const w of workspace.windowList()) if (at[w.caption]) { const f = w.frameGeometry, c = w.clientGeometry, s = w.output.devicePixelRatio, p = at[w.caption];
@@ -25,6 +30,24 @@ sleep 1; $q org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript $n >/dev
 
 def unit(title):
     return 'dg-' + title.replace(' ', '-')
+
+
+def start(title, command, more=''):
+    guest(f"systemd-run --user --quiet --collect --unit={unit(title)} --working-directory=$HOME/game -E WAYLAND_DISPLAY -E DISPLAY -E XAUTHORITY $HOME/game/game_load {command} '{title}' {more}", 40)
+
+
+def put(windows):
+    guest(PLACE.replace('{PLACES}', repr({title: list(place) for title, _, _, place in windows})), 40)
+
+
+def beside_builder(action):
+    title, _, command, _ = BUILDER
+    start(title, command, BUILD_MS)
+    time.sleep(3)
+    put([BUILDER])
+    action()
+    if guest(f'systemctl --user is-active {unit(title)}; systemctl --user stop {unit(title)}; true', 40).split()[:1] != ['active']:
+        raise drive.Dead('the program that builds shaders ended')
 
 
 def show(title, full):
@@ -49,13 +72,14 @@ def run(small, big, refresh):
         look(seconds)
         seen.append([what, round(start, 2), round(time.time(), 2)])
     for title, _, command, _ in WINDOWS:
-        guest(f"systemd-run --user --quiet --collect --unit={unit(title)} --working-directory=$HOME/game -E WAYLAND_DISPLAY -E DISPLAY -E XAUTHORITY $HOME/game/game_load {command} '{title}'", 40)
+        start(title, command)
     time.sleep(4)
     if (out := guest('systemctl --user is-active ' + ' '.join(unit(title) for title, *_ in WINDOWS) + '; true', 20) or 'no answer').split() != ['active'] * len(WINDOWS):
         raise drive.Dead(f'the numbered windows did not start: {out.split()}')
-    guest(PLACE.replace('{PLACES}', repr({title: list(place) for title, _, _, place in WINDOWS})), 40)
+    put(WINDOWS)
     part('desktop', lambda: None, 5)
     drive.save('frames')
+    beside_builder(lambda: (part('beside a program that builds shaders', lambda: None, 15), drive.save('frames-shaders')))
     part('menu', lambda: (keys(META), time.sleep(1.5), keys(ESC)), 2)
     part('overview', lambda: (keys(META, W), time.sleep(2), keys(ESC)), 2)
     part('smaller mode', mode(small), 6)
@@ -72,5 +96,7 @@ def run(small, big, refresh):
             part('fullscreen, smaller mode', mode(small), 4)
             part('fullscreen, full mode', mode(big), 4)
         part(f'{what}, window again', lambda: show(title, False), 2)
+    title, what, _, _ = WINDOWS[1]
+    beside_builder(lambda: part(f'{what}, fullscreen beside a program that builds shaders', lambda: show(title, True), 10))
     guest('systemctl --user stop ' + ' '.join(unit(title) for title, *_ in WINDOWS) + '; true', 40)
     return seen

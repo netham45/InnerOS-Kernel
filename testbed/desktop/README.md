@@ -11,7 +11,7 @@ repo's HEAD. Uncommitted changes are not in it. The launcher isn't tested: its c
 The check itself is taken from one commit as well: `--testbed REV`, without it lkl-freebsd's HEAD. To try a change of the check, `--testbed working` runs the
 files as they are; that gives no release result.
 
-- The run takes about 17 minutes, building a new version before it 3 to 10 more. What was built is used again.
+- The run takes about 12 minutes (v0.1.371: 9 min 20 s, and the start of the VM), building a new version before it 3 to 10 more. What was built is used again.
 - It builds the core in one of kvmhost's three build places (`build-place.sh`: 2 GiB and 4 CPUs each, once 6 GiB are free), everything else in one build VM (4 GiB, once 8 are free, `build-vm.lock`), and holds `desk.lock` only for the run, which needs 20 GiB there.
 - It waits for the memory first, without a lock, and then takes the locks it needs together or none of them (`take` in `check.py`). While one is busy the others stay free for short jobs. After ten minutes of that it keeps what it gets, for ten minutes at most.
 - From the session's start until the desktop's programs are back it has kvmhost to itself: builds stand still (they go on by themselves), and it holds

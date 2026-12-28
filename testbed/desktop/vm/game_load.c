@@ -9,8 +9,9 @@
  *                                it goes on showing frames until SIGTERM, then says how even they were ("end") and quits without freeing anything.
  *                                SIGUSR1: it goes fullscreen, as a game's own setting does. SIGUSR2: back into its window, in front of the others.
  *   game_load show TITLE         only the window and its frames, until SIGTERM
- *   game_load frames wayland|x11 PAUSE_MS TITLE
- *                                an OpenGL program with a window of 800x120 (SDL 3): a frame at every refresh, or PAUSE_MS after the last one
+ *   game_load frames wayland|x11 PAUSE_MS TITLE [BUILD_MS]
+ *                                an OpenGL program with a window of 800x120 (SDL 3): a frame at every refresh, or PAUSE_MS after the last one. BUILD_MS: each
+ *                                frame is drawn with a new shader, as long as one that takes the GPU server about that time to build
  *   game_load big MIB GROW_MIB HOLD_S
  *                                takes MIB of GPU memory (0: all that Venus reports) from every heap that has a type, while 4 other programs grow by
  *                                GROW_MIB in all, and keeps it for HOLD_S seconds
@@ -804,7 +805,37 @@ static int show_only(const char *title)
     return shown();
 }
 
-static int frames(const char *driver, unsigned pause_ms, const char *title)
+static struct {
+    unsigned (*CreateShader)(unsigned), (*CreateProgram)(void);
+    void (*ShaderSource)(unsigned, int, const char *const *, const int *), (*CompileShader)(unsigned), (*AttachShader)(unsigned, unsigned), (*LinkProgram)(unsigned);
+    void (*GetProgramiv)(unsigned, unsigned, int *), (*UseProgram)(unsigned), (*DeleteShader)(unsigned), (*DeleteProgram)(unsigned), (*Rectf)(float, float, float, float);
+} gl;
+
+/* Fills the scissor with a shader that nobody has built before. */
+static void new_shader(unsigned lines)
+{
+    static char text[1 << 18];
+    const char *source = text;
+    size_t n = sprintf(text, "void main() { vec4 c = gl_FragCoord * 0.01;\n");
+    int linked = 0;
+    for (unsigned i = 0; i < lines && n < sizeof(text) - 256; i++)
+        n += sprintf(text + n, "c = sin(c.yzwx * %u.%03u + vec4(0.%03u, 0.1, 0.2, 0.%03u));\n", 1 + i % 7, (show.frames * 7 + i) % 1000, (show.frames + i * 3) % 1000, getpid() % 1000);
+    sprintf(text + n, "gl_FragColor = abs(c) * 0.3; }\n");
+    const unsigned shader = gl.CreateShader(0x8b30 /* GL_FRAGMENT_SHADER */), program = gl.CreateProgram();
+    gl.ShaderSource(shader, 1, &source, NULL);
+    gl.CompileShader(shader);
+    gl.AttachShader(program, shader);
+    gl.LinkProgram(program);
+    gl.GetProgramiv(program, 0x8b82 /* GL_LINK_STATUS */, &linked);
+    if (!linked) die("a new shader", 0);
+    gl.UseProgram(program);
+    gl.Rectf(-1, -1, 1, 1);
+    gl.UseProgram(0);
+    gl.DeleteShader(shader);
+    gl.DeleteProgram(program);
+}
+
+static int frames(const char *driver, unsigned pause_ms, const char *title, unsigned build_ms)
 {
     static struct {
         bool (*Init)(uint32_t);
@@ -830,13 +861,17 @@ static int frames(const char *driver, unsigned pause_ms, const char *title)
     if (!sdl.Init(0x20 /* video */)) die("SDL_Init", 0);
     void *window = sdl.CreateWindow(title, 800, 120, 2 /* OpenGL */);
     if (!window || !sdl.GL_CreateContext(window)) die("a window with OpenGL", 0);
-    sdl.GL_SetSwapInterval(1);
+    sdl.GL_SetSwapInterval(build_ms ? 0 : 1);   /* one that builds goes on behind a fullscreen window, too */
     void (*clear_colour)(float, float, float, float), (*clear)(unsigned), (*scissor)(int, int, int, int), (*enable)(unsigned);
     *(void **)&clear_colour = sdl.GL_GetProcAddress("glClearColor");
     *(void **)&clear = sdl.GL_GetProcAddress("glClear");
     *(void **)&scissor = sdl.GL_GetProcAddress("glScissor");
     *(void **)&enable = sdl.GL_GetProcAddress("glEnable");
     enable(0x0c11 /* GL_SCISSOR_TEST */);
+#define GL(name) if (!(*(void **)&gl.name = sdl.GL_GetProcAddress("gl" #name))) die("gl" #name, 0);
+    GL(CreateShader) GL(CreateProgram) GL(ShaderSource) GL(CompileShader) GL(AttachShader) GL(LinkProgram) GL(GetProgramiv) GL(UseProgram) GL(DeleteShader) GL(DeleteProgram) GL(Rectf)
+    unsigned lines = 1;
+    double shown_at = now();
     for (uint64_t event[16]; !told_to_quit; show.frames++) {
         int width, height;
         while (sdl.PollEvent(event)) ;
@@ -846,6 +881,10 @@ static int frames(const char *driver, unsigned pause_ms, const char *title)
         scissor(0, 0, width, height);
         clear_colour(0.2f, 0.2f, 0.25f, 1);
         clear(0x4000 /* GL_COLOR_BUFFER_BIT */);
+        if (build_ms) {
+            scissor(0, 0, width, 40);
+            new_shader(lines);
+        }
         for (unsigned i = 0; i < CELLS; i++) {
             const unsigned colour = stamp_colour(show.frames, i);
             scissor(STRIP_X + i * CELL, height - 2 * CELL, CELL, 2 * CELL);
@@ -853,6 +892,12 @@ static int frames(const char *driver, unsigned pause_ms, const char *title)
             clear(0x4000);
         }
         if (!sdl.GL_SwapWindow(window)) die("SDL_GL_SwapWindow", 0);
+        if (build_ms) {
+            const double took = (now() - shown_at) * 1000;
+            shown_at = now();
+            if (took > 1.5 * build_ms) lines = lines > 1 ? lines / 2 : 1;
+            else if (took < build_ms && show.frames % 3 == 0 && lines < 200) lines++;
+        }
         if (pause_ms) usleep(pause_ms * 1000);
     }
     return shown();
@@ -964,8 +1009,8 @@ int main(int argc, char **argv)
     if (argc == 8 && !strcmp(argv[1], "play"))
         return play(argv[2], strtoull(argv[3], NULL, 0), strtoull(argv[4], NULL, 0), strtoull(argv[5], NULL, 0), atoi(argv[6]), atoi(argv[7]));
     if (argc == 3 && !strcmp(argv[1], "show")) return show_only(argv[2]);
-    if (argc == 5 && !strcmp(argv[1], "frames")) return frames(argv[2], atoi(argv[3]), argv[4]);
+    if ((argc == 5 || argc == 6) && !strcmp(argv[1], "frames")) return frames(argv[2], atoi(argv[3]), argv[4], argc == 6 ? atoi(argv[5]) : 0);
     if (argc == 5 && !strcmp(argv[1], "big")) return big(strtoull(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), atoi(argv[4]));
-    fprintf(stderr, "usage: game_load files DIR MIB | play DIR GPU_MIB OWN_MIB READ_MIB LEVELS BUFFERS | show TITLE | frames wayland|x11 PAUSE_MS TITLE | big MIB GROW_MIB HOLD_S\n");
+    fprintf(stderr, "usage: game_load files DIR MIB | play DIR GPU_MIB OWN_MIB READ_MIB LEVELS BUFFERS | show TITLE | frames wayland|x11 PAUSE_MS TITLE [BUILD_MS] | big MIB GROW_MIB HOLD_S\n");
     return 2;
 }
