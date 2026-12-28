@@ -714,6 +714,9 @@ def from_commit(rev):
         run(['tar', '-xf', '-', '-C', str(copy)], stdin=archive.stdout)
     if archive.returncode:
         raise Broken(f'git archive {rev} of {ROOT}')
+    if 'TB_BED' not in (copy / 'testbed/desktop/check.py').read_text():
+        shutil.rmtree(copy)
+        raise Broken(f'the check of {rev[:12]} is too old to run from a copy')
     os.environ.update(TB_REPO=str(ROOT), TB_BED=rev)
     os.execv(sys.executable, [sys.executable, str(copy / 'testbed/desktop/check.py'), *sys.argv[1:]])
 
