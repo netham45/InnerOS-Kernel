@@ -282,15 +282,16 @@ static void t_stripe_call_shape_bench(unsigned mib)
     }
 }
 
-/* Eight queues.  The oldest write that waits for admission lies ahead of younger ones in the same part file: those may not use up what it needs to be admitted, or none of them
- * ever runs. */
-static void t_oldest_parked_write_is_admitted(void)
+/* Eight queues.  Younger writes wait for the oldest one that is not admitted yet: they may not use up what it needs to be admitted, or none of them ever runs.  They wait because it
+ * lies ahead of them in the same part file, or (`read`) because the first of them has to wait for a read that has to wait for it. */
+static void t_oldest_parked_write_is_admitted(int read)
 {
     enum { NQ = 8, HELD = 6 };
     struct sb s;
-    struct blkreq held[HELD], oldest, young[NQ - 1];
+    struct blkreq held[HELD], oldest, young[NQ - 1], rd;
+    const uint64_t first = read ? 16 * 2048 - 512 : 0;               /* 1280 KiB; with a read they end at 17 MiB, where the younger ones begin */
     void *bb[2];
-    uint32_t bl[2] = { 1u << 20, 262144 };
+    uint32_t bl[2] = { 1u << 20, 262144 }, half = 524288;
 
     sb_open_queues(&s, 512u << 20, 1u << 20, NQ);
     bb[0] = bb[1] = arena_alloc(1u << 20);
@@ -300,10 +301,17 @@ static void t_oldest_parked_write_is_admitted(void)
         held[i] = blk_submit_q(&s.d, NQ - 1, 1, (uint64_t)(256 + 8 * i + 2 + i % 5) * 2048, 2, bb, bl, 0);
     drv_notify(&s.d, NQ - 1);
     wait_gate(1);
-    oldest = blk_submit_q(&s.d, NQ - 1, 1, 0, 2, bb, bl, 0);
+    oldest = blk_submit_q(&s.d, NQ - 1, 1, first, 2, bb, bl, 0);
     drv_notify(&s.d, NQ - 1);
+    if (read) {
+        void *to = arena_alloc(half);
+
+        rd = blk_submit_q(&s.d, NQ - 1, 0, 16 * 2048 + 1536, 1, &to, &half, 1);
+        drv_notify(&s.d, NQ - 1);
+        usleep(5000);
+    }
     for (int i = 0; i < NQ - 1; i++) {
-        young[i] = blk_submit_q(&s.d, i, 1, (uint64_t)(8 * (i + 1)) * 2048, 1, bb, bl, 0);
+        young[i] = blk_submit_q(&s.d, i, 1, (uint64_t)(read ? 17 + 8 * i : 8 * (i + 1)) * 2048, 1, bb, bl, 0);
         drv_notify(&s.d, i);
     }
     usleep(20000);
@@ -314,6 +322,8 @@ static void t_oldest_parked_write_is_admitted(void)
     if (*oldest.status == 0) {
         sb_wait(held, HELD);
         sb_wait(young, NQ - 1);
+        if (read)
+            sb_wait(&rd, 1);
         sb_close(&s);
     } else {
         printf("the disk has stopped for good\n");

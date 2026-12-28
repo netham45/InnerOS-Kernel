@@ -775,8 +775,25 @@ blk_behind_parked(const struct dev_blk *b, const struct blk_job *j)
     return 0;
 }
 
-/* Admit parked heads in rotation, but only while the credit fits the oldest, and none that is queued behind a parked write: what it took could be just what that one needs,
- * and then neither ever runs. */
+static int
+blk_older_read_overlap(const struct dev_blk *b, const struct blk_job *j)
+{
+    const struct blk_job *r;
+
+    for (r = b->active_reads; r != NULL; r = r->read_next)
+        if (r->seq < j->seq && blk_overlaps(r, j))
+            return 1;
+    for (r = b->small_reads.first; r != NULL; r = r->next)
+        if (r->seq < j->seq && blk_overlaps(r, j))
+            return 1;
+    for (r = b->reads.first; r != NULL; r = r->next)
+        if (r->seq < j->seq && blk_overlaps(r, j))
+            return 1;
+    return 0;
+}
+
+/* Admit parked heads in rotation, but only while the credit fits the oldest, and none that is queued behind a parked write or waits for an older read, which may itself wait
+ * for a parked write: what it took could be just what that one needs, and then neither ever runs. */
 static int
 blk_promote(struct dev_blk *b)
 {
@@ -809,7 +826,7 @@ blk_promote(struct dev_blk *b)
             struct blk_job *j = q->first;
 
             if (j == NULL || !blk_admission_fits(b, j) ||
-                (j != oldest && blk_behind_parked(b, j)))
+                (j != oldest && (blk_behind_parked(b, j) || blk_older_read_overlap(b, j))))
                 continue;
             if (eligible > 1 && j != oldest && b->admitted_jobs != 0 &&
                 (q->admitted_jobs >= (b->admit_job_limit + b->nqueues - 1) / b->nqueues ||
@@ -830,23 +847,6 @@ blk_promote(struct dev_blk *b)
             break;
     }
     return changed;
-}
-
-static int
-blk_older_read_overlap(const struct dev_blk *b, const struct blk_job *j)
-{
-    const struct blk_job *r;
-
-    for (r = b->active_reads; r != NULL; r = r->read_next)
-        if (r->seq < j->seq && blk_overlaps(r, j))
-            return 1;
-    for (r = b->small_reads.first; r != NULL; r = r->next)
-        if (r->seq < j->seq && blk_overlaps(r, j))
-            return 1;
-    for (r = b->reads.first; r != NULL; r = r->next)
-        if (r->seq < j->seq && blk_overlaps(r, j))
-            return 1;
-    return 0;
 }
 
 /* Helpers below run under b->lock. Older accepted reads pin overlapping writes. */

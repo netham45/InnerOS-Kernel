@@ -3774,7 +3774,8 @@ int main(void)
     t_call_areas_wait_not_fail();
 #ifdef WB_TESTS
 #endif
-    t_oldest_parked_write_is_admitted();
+    t_oldest_parked_write_is_admitted(0);
+    t_oldest_parked_write_is_admitted(1);
     t_stripe_1m_blocks_share_a_call();
     t_stripe_1m_flush_splits_calls();
     t_stripe_64k_same_part_adjacent();
