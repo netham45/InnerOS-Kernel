@@ -364,14 +364,20 @@ bool lkl_virtgpu_oom_victim_holds(struct task_struct *p)
 
 /* ---- what there is ---- */
 
-/* What buffers of class @cls could get at this moment: what nobody uses (virtgpu_gtt_idle.h) and the ready blocks it may take.  Never sleeps. */
-static u64 vgtt_available(enum vgtt_class cls, bool told)
+/* The ready blocks class @cls may take. */
+static u64 vgtt_ready_bytes(enum vgtt_class cls)
 {
 	unsigned int ready = READ_ONCE(vgtt.nready[VGTT_SPARE]);
 
 	if (cls != VGTT_POOL)
 		ready += READ_ONCE(vgtt.nready[1]) + (cls == VGTT_GAME ? 0 : READ_ONCE(vgtt.nready[0]));
-	return vgtt_idle(cls, told) + (u64)ready * VGTT_BLOCK;
+	return (u64)ready * VGTT_BLOCK;
+}
+
+/* What buffers of class @cls could get at this moment: what nobody uses (virtgpu_gtt_idle.h) and the ready blocks it may take.  Never sleeps. */
+static u64 vgtt_available(enum vgtt_class cls, bool told)
+{
+	return vgtt_idle(cls, told) + vgtt_ready_bytes(cls);
 }
 
 /* ---- limits ---- */
@@ -394,6 +400,17 @@ static u64 vgtt_young_pending(u64 enough, bool blocks)
 			bytes += round_down(g->bytes, VGTT_BLOCK);
 	}
 	return bytes;
+}
+
+/*
+ * Will a buffer of @bytes fit once the memory freed moments ago is back?  Not when more is lacking than that: beside a window's texture or two on their way all loading
+ * threads waited a second for buffers beyond what their game was told, with hundreds of MiB too little, and were refused then.  vgtt.lock held.
+ */
+static bool vgtt_pending_helps(enum vgtt_class cls, u64 bytes)
+{
+	const s64 lacks = (s64)(vgtt.led.promised + bytes) - (s64)vgtt_ready_bytes(cls) - vgtt_idle_left_over(cls, false);
+
+	return lacks <= 0 || (s64)vgtt_young_pending(lacks, false) >= lacks;
 }
 
 /* Would a buffer of @bytes for class @cls be granted now? */
@@ -456,11 +473,11 @@ static int vgtt_charge(enum vgtt_class cls, u64 bytes, struct vgtt_owner *owner)
 			spin_unlock(&vgtt.lock);
 			return 0;
 		}
-		helps = vgtt_ledger_fits(&vgtt.led, cls, bytes, available + vgtt_young_pending(vgtt.led.promised + bytes, false));
+		helps = told || vgtt_pending_helps(cls, bytes);
 		seq = vgtt.freed_pages;
 		spin_unlock(&vgtt.lock);
 		left = (long)(deadline - jiffies);
-		if ((!helps && !told) || left <= 0)
+		if (!helps || left <= 0)
 			return -ENOMEM;
 		left = min(left, (long)HZ / 10);	/* look again soon: what comes back wakes this, but swapping goes on too, and that may be enough first */
 		if (wait_event_killable_timeout(vgtt.free_wq, READ_ONCE(vgtt.freed_pages) != seq, left) < 0)

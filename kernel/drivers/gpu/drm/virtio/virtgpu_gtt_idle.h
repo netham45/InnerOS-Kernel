@@ -118,16 +118,21 @@ static inline long vgtt_idle_cache(long used, long now)
 	return now > used ? now - used : 0;
 }
 
-/* Pages that buffers may take now.  A page swapped to zram frees two thirds of itself. */
-static inline u64 vgtt_idle_pages(const struct vgtt_mem *m)
+/* Pages that buffers may take now, below 0: how many have to come back first.  A page swapped to zram frees two thirds of itself. */
+static inline long vgtt_idle_balance(const struct vgtt_mem *m)
 {
 	long zram = m->anon < m->swap_ram ? m->anon : m->swap_ram;
 	long disk = m->anon - zram < m->swap_disk ? m->anon - zram : m->swap_disk;
 	long all = m->free - m->reserve + m->file + m->slab + zram / 3 * 2 + disk - m->owed;
 	long place = m->movable + (m->spare > 0 ? m->spare : 0);
 
-	if (all > place)
-		all = place;
+	return all < place ? all : place;
+}
+
+static inline u64 vgtt_idle_pages(const struct vgtt_mem *m)
+{
+	const long all = vgtt_idle_balance(m);
+
 	return all > 0 ? all : 0;
 }
 
@@ -143,6 +148,8 @@ static inline long vgtt_spare_pages(long free, long file, long anon, long swap, 
  * although others use them: whatever can be swapped out counts, used lately or not.  Never sleeps; reads counters only.
  */
 u64 vgtt_idle(enum vgtt_class cls, bool told);
+/* The same, below 0 when more than all of it is taken: as many bytes have to come back before a buffer gets any. */
+s64 vgtt_idle_left_over(enum vgtt_class cls, bool told);
 /* 2 MiB blocks buffers may still take from the normal zone; 0 or less: none. */
 long vgtt_normal_spare(void);
 /* The looks at the sample; until the first two are over nothing in use counts as idle. */

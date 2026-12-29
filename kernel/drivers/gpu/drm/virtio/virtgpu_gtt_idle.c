@@ -275,7 +275,7 @@ long vgtt_normal_spare(void)
 	return idle_spare_pages(max(get_nr_swap_pages(), 0L)) / (long)(SZ_2M >> PAGE_SHIFT);
 }
 
-u64 vgtt_idle(enum vgtt_class cls, bool told)
+s64 vgtt_idle_left_over(enum vgtt_class cls, bool told)
 {
 	struct zone *zone = idle_zone(ZONE_MOVABLE);
 	long swap = max(get_nr_swap_pages(), 0L), stolen, slab, file, low = 0;
@@ -305,5 +305,10 @@ u64 vgtt_idle(enum vgtt_class cls, bool told)
 	m.movable = zone_page_state(zone, NR_FREE_PAGES) + zone_page_state(zone, NR_ZONE_ACTIVE_FILE) + zone_page_state(zone, NR_ZONE_INACTIVE_FILE) +
 		    zone_page_state(zone, NR_ZONE_ACTIVE_ANON) + zone_page_state(zone, NR_ZONE_INACTIVE_ANON) - high_wmark_pages(zone);
 	m.spare = idle_spare_pages(swap);
-	return vgtt_idle_pages(&m) << PAGE_SHIFT;
+	return (s64)vgtt_idle_balance(&m) * PAGE_SIZE;
+}
+
+u64 vgtt_idle(enum vgtt_class cls, bool told)
+{
+	return max_t(s64, vgtt_idle_left_over(cls, told), 0);
 }
