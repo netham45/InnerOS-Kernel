@@ -27,6 +27,7 @@
  * that is every game in a window or at a smaller size than the display's, when its buffer would be refused otherwise: a game that is refused memory ends.
  */
 #include <linux/bitmap.h>
+#include <linux/buffer_head.h>
 #include <linux/cma.h>
 #include <linux/gfp.h>
 #include <linux/init.h>
@@ -37,7 +38,9 @@
 #include <linux/mmzone.h>
 #include <linux/page-isolation.h>
 #include <linux/page_idle.h>
+#include <linux/pagemap.h>
 #include <linux/pfn.h>
+#include <linux/rcupdate.h>
 #include <linux/sched/mm.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
@@ -294,6 +297,42 @@ static bool vacate_done_with(struct page *page, struct folio *folio)
 	return false;
 }
 
+/* Without the folio's lock only a guess: it may go meanwhile, the inode with its mapping stays until RCU is through. */
+static bool vacate_disk_block(struct folio *folio)
+{
+	struct address_space *mapping;
+	bool is;
+
+	rcu_read_lock();
+	mapping = folio_mapping(folio);
+	is = mapping && READ_ONCE(mapping->a_ops)->migrate_folio == buffer_migrate_folio_norefs;
+	rcu_read_unlock();
+	return is;
+}
+
+/*
+ * A block of a file system's own (group descriptors, bitmaps, what its journal holds) that it keeps a reference to: its page cannot move for as long, for ext4 while it is
+ * mounted (buffer_migrate_folio_norefs).  They lie in the normal zone.  A thread tried places with one 480 times in a row, half a second long, and found none that emptied.
+ */
+static bool vacate_held(struct page *page, struct folio *folio)
+{
+	bool held = false;
+
+	if (!folio_test_private(folio) || !vacate_disk_block(folio) || !folio_try_get(folio))
+		return false;
+	if (page_folio(page) == folio && folio_trylock(folio)) {
+		struct buffer_head *head = vacate_disk_block(folio) ? folio_buffers(folio) : NULL, *bh = head;
+
+		while (bh && !held) {
+			held = atomic_read(&bh->b_count);
+			bh = bh->b_this_page != head ? bh->b_this_page : NULL;
+		}
+		folio_unlock(folio);
+	}
+	folio_put(folio);
+	return held;
+}
+
 /*
  * What emptying the pageblock at @pfn costs, in pages: free pages and page cache nobody needs any more (vacate_done_with) cost nothing, the cache is dropped where it is;
  * the rest is copied elsewhere, pages in use by programs count more.  UINT_MAX: something in it does not move, or not before some I/O is done.  *@used: not all of it is free.  The
@@ -321,6 +360,8 @@ static unsigned int vacate_cost(unsigned long pfn, bool *used)
 			n = min(1UL << min_t(unsigned int, folio_order(folio), MAX_PAGE_ORDER), pageblock_nr_pages);
 			if (folio_test_writeback(folio) || folio_test_locked(folio))
 				return UINT_MAX;	/* it would have to be waited for */
+			if (vacate_held(page, folio))
+				return UINT_MAX;
 			if (folio_mapped(folio))
 				cost += 4 * n;
 			else if (__folio_test_movable(folio) || folio_test_swapbacked(folio) || folio_test_dirty(folio) || folio_test_active(folio) ||
