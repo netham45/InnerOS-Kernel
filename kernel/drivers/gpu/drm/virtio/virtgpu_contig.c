@@ -902,6 +902,10 @@ static struct {
 /*
  * The cheapest pageblock of @zone to empty: of the next VACATE_WINDOW from *@cursor on, or of the first window that has one that costs no more than *@cost, which
  * is then what it costs.  0: none in the whole zone.
+ *
+ * One in the movable zone that is free already takes as much memory as one whose pages are copied elsewhere, without a copy.  Only whoever may copy gets it (*@cost above
+ * 0): the page allocator keeps it back below the zone's low mark, and once GPU blocks have the rest of the zone nothing raises that again, as free pages in the areas
+ * count for kswapd.  In the normal zone what is below the mark is the kernel's.
  */
 static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned int *cost)
 {
@@ -920,7 +924,9 @@ static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned i
 				 get_pageblock_migratetype(pfn_to_page(pfn)) == MIGRATE_MOVABLE ? vacate_cost(pfn, &used) : UINT_MAX;
 
 		at = (at + 1) % blocks;
-		if (used && c < least) {	/* not the screen's, not the kernel's, and not free already */
+		if (!used && !c)
+			c = zone_idx(zone) == ZONE_MOVABLE ? 1 : UINT_MAX;
+		if (c < least) {	/* not the screen's and not the kernel's */
 			least = c;
 			best = pfn;
 		}

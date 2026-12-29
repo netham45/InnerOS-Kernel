@@ -5,7 +5,9 @@
  * migrates), 2 MiB GPU blocks that never move, long-term pins, and pages somebody holds for a while.
  */
 #include <linux/blkdev.h>
+#include <linux/buffer_head.h>
 #include <linux/cma.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -555,6 +557,172 @@ static void small_game_test(void)
 	shmem_truncate_range(file_inode(cache), 0, -1);
 }
 
+/*
+ * The normal zone has page cache of a disk, and in every other place its file system keeps one block for good.  Such a place never empties: it is not tried, and the next
+ * one gives its blocks.
+ */
+#define DISK_PAGES	(96UL << 8)
+static void held_blocks_test(void)
+{
+	struct zone *normal = &NODE_DATA(0)->node_zones[ZONE_NORMAL];
+	struct file *disk = bdev_file_open_by_dev(MKDEV(RAMDISK_MAJOR, 0), BLK_OPEN_READ, NULL, NULL);
+	struct page *two[VGTT_VACATE_BLOCKS];
+	static DECLARE_BITMAP(has, 1024);	/* places with a held block: no more than one each */
+	unsigned long i, held = 0, n[4] = { };
+	struct buffer_head **bh = vzalloc(DISK_PAGES * sizeof(*bh));
+	LIST_HEAD(blocks);
+	struct page *page, *tmp;
+
+	CHECK(!IS_ERR(disk) && bh, "disk");
+	if (IS_ERR(disk) || !bh)
+		return;
+	mapping_set_gfp_mask(disk->f_mapping, GFP_USER);	/* as a real disk's (bdev_alloc) */
+	for (i = 0; i < DISK_PAGES; i++) {
+		unsigned long block;
+
+		bh[i] = __bread(file_bdev(disk), i, PAGE_SIZE);
+		if (!bh[i])
+			break;
+		block = (page_to_pfn(folio_page(bh[i]->b_folio, 0)) - normal->zone_start_pfn) / pageblock_nr_pages;
+		if (page_zone(folio_page(bh[i]->b_folio, 0)) == normal && block % 2 && block < 1024 && !__test_and_set_bit(block, has)) {
+			held++;
+			continue;
+		}
+		brelse(bh[i]);
+		bh[i] = NULL;
+	}
+	invalidate_bh_lrus();
+	lru_add_drain_all();
+	for (i = 0; i < 16; i++) {
+		enum vgtt_vacated is = virtio_gpu_vacate(ZONE_NORMAL, VGTT_VACATE_ANY, two);
+		unsigned long k;
+
+		n[is]++;
+		for (k = 0; is == VGTT_VACATED && k < VGTT_VACATE_BLOCKS; k++)
+			list_add(&two[k]->lru, &blocks);
+	}
+	pr_emerg("%lu blocks of a disk held in the normal zone, 16 places asked for: %lu emptied, %lu did not, %lu times no room, %lu times none\n", held, n[VGTT_VACATED], n[VGTT_VACATE_BUSY],
+		 n[VGTT_VACATE_NOMEM], n[VGTT_VACATE_NONE]);
+	CHECK(held >= 4 && n[VGTT_VACATED] >= 4 && n[VGTT_VACATE_BUSY] <= 2, "%lu tries in vain", n[VGTT_VACATE_BUSY]);
+	list_for_each_entry_safe(page, tmp, &blocks, lru) {
+		list_del(&page->lru);
+		__free_pages(page, 9);
+	}
+	for (i = 0; i < DISK_PAGES; i++)
+		brelse(bh[i]);
+	vfree(bh);
+	invalidate_bdev(file_bdev(disk));
+	fput(disk);
+}
+
+/* Four of the driver's workers need a block each, at once, and only the screen's areas are left: one area is emptied and serves all four, not one for each. */
+static struct {
+	struct completion begin;
+	atomic_t running;
+	struct page *block[4];
+} lending;
+
+static int lends(void *arg)
+{
+	wait_for_completion(&lending.begin);
+	lending.block[(long)arg] = virtio_gpu_contig_lend(true);
+	atomic_dec(&lending.running);
+	return 0;
+}
+
+static void lend_once(unsigned long *most)
+{
+	unsigned long areas = 0, got = 0, i, k;
+
+	expire();
+	cache_fill(48 << 8);		/* programs have the areas, too */
+	init_completion(&lending.begin);
+	atomic_set(&lending.running, ARRAY_SIZE(lending.block));
+	for (i = 0; i < ARRAY_SIZE(lending.block); i++)
+		CHECK(!IS_ERR(kthread_run(lends, (void *)i, "lends")), "thread");
+	msleep(50);
+	/* with programs that compute the one CPU goes round: each worker gets as far as choosing an area before the first has emptied its own */
+	WRITE_ONCE(beside.stop, false);
+	atomic_set(&beside.running, 2);
+	for (i = 0; i < 2; i++)
+		CHECK(!IS_ERR(kthread_run(computes, NULL, "computes")), "thread");
+	complete_all(&lending.begin);
+	while (atomic_read(&lending.running))
+		msleep(1);
+	WRITE_ONCE(beside.stop, true);
+	while (atomic_read(&beside.running))
+		msleep(1);
+	for (i = 0; i < ARRAY_SIZE(lending.block); i++) {
+		if (!lending.block[i])
+			continue;
+		got++;
+		for (k = 0; k < i; k++)
+			if (lending.block[k] && (page_to_pfn(lending.block[k]) - area_pfn) / SCREEN == (page_to_pfn(lending.block[i]) - area_pfn) / SCREEN)
+				break;
+		areas += k == i;
+	}
+	*most = max(*most, areas);
+	CHECK(got == ARRAY_SIZE(lending.block), "%lu blocks", got);
+	for (i = 0; i < ARRAY_SIZE(lending.block); i++)
+		CHECK(!lending.block[i] || virtio_gpu_contig_unlend(lending.block[i]), "not lent");
+	memset(lending.block, 0, sizeof(lending.block));
+}
+
+static void lend_test(void)
+{
+	unsigned long most = 0, r;
+
+	for (r = 0; r < 4; r++)
+		lend_once(&most);
+	pr_emerg("four workers at once, four times: blocks out of %lu areas at most\n", most);
+	CHECK(most == 1, "%lu areas emptied for four blocks", most);
+}
+
+/*
+ * A game has filled the zone with GPU blocks, as far as the page allocator gives them: down to the low mark.  The blocks that are free below it are its, too, and none
+ * lies there while its threads wait for one.  Not without need (cost 0), and not in the normal zone: that is the kernel's reserve.
+ */
+static void last_blocks_test(void)
+{
+	const unsigned long mark = mz->_watermark[WMARK_LOW];
+	struct zone *normal = &NODE_DATA(0)->node_zones[ZONE_NORMAL];
+	struct page *two[VGTT_VACATE_BLOCKS], *page, *tmp;
+	unsigned long outside = 0, spared, kernels = zone_page_state(normal, NR_FREE_PAGES), i, n = 0;
+	LIST_HEAD(blocks);
+
+	mz->_watermark[WMARK_LOW] = mark + (64UL << 8);
+	for (;;) {
+		unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
+
+		page = zone_watermark_ok(mz, 9, low_wmark_pages(mz), ZONE_MOVABLE, 0) ? alloc_pages(GFP_NOWAIT | __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_COMP | __GFP_NOWARN, 9) : NULL;
+		memalloc_flags_restore(flags);
+		if (!page)
+			break;
+		list_add_tail(&page->lru, &blocks);
+	}
+	outside = zone_page_state(mz, NR_FREE_PAGES) - zone_page_state(mz, NR_FREE_CMA_PAGES);
+	spared = virtio_gpu_vacate(ZONE_MOVABLE, 0, two);
+	CHECK(spared == VGTT_VACATE_NONE, "a stock took what is free below the mark");
+	while (virtio_gpu_vacate(ZONE_MOVABLE, VGTT_VACATE_ANY, two) == VGTT_VACATED) {
+		n++;
+		for (i = 0; i < VGTT_VACATE_BLOCKS; i++) {
+			CHECK(page_zone(two[i]) == mz && !in_area(page_to_pfn(two[i])), "block %lx", page_to_pfn(two[i]));
+			list_add_tail(&two[i]->lru, &blocks);
+		}
+	}
+	i = zone_page_state(mz, NR_FREE_PAGES) - zone_page_state(mz, NR_FREE_CMA_PAGES);
+	pr_emerg("a zone full of GPU blocks: %lu MiB free outside the areas below the low mark, %lu MiB when %lu places were asked for\n", outside >> 8, i >> 8, n);
+	CHECK(outside >= 32UL << 8 && i <= 16UL << 8, "%lu MiB lie free while a game waits for blocks", i >> 8);
+	i = zone_page_state(normal, NR_FREE_PAGES);
+	CHECK(i + (8UL << 8) >= kernels, "the kernel's zone had %lu pages free and has %lu", kernels, i);
+	list_for_each_entry_safe(page, tmp, &blocks, lru) {
+		list_del(&page->lru);
+		__free_pages(page, 9);
+	}
+	mz->_watermark[WMARK_LOW] = mark;
+	drain_all_pages(mz);
+}
+
 static int __init contig_test(void)
 {
 	DECLARE_COMPLETION_ONSTACK(file_cache_done);
@@ -572,7 +740,9 @@ static int __init contig_test(void)
 	CHECK(zone_cma_pages(mz) == AREA, "the area of a 3840x2160 display");
 	if (failures)
 		goto out;
+	held_blocks_test();
 	lru_add_drain_all();
+	drain_all_pages(mz);
 	before = zone_page_state(mz, NR_FREE_PAGES);
 	cache = shmem_file_setup("contig-test", 1LL << 32, VM_NORESERVE);
 	pins = vmalloc(array_size(PINS, sizeof(*pins)));
@@ -831,9 +1001,10 @@ static int __init contig_test(void)
 	CHECK(!IS_ERR(kthread_run(file_cache_test, &file_cache_done, "file-cache")), "thread");
 	wait_for_completion(&file_cache_done);
 
-	/* 8. a game on a full desktop, then one in a window */
+	/* 8. a game on a full desktop, then one in a window; then loading threads that find only the areas left */
 	game_test();
 	small_game_test();
+	lend_test();
 
 	/* 9. another size drops the ready pieces; everything comes back at the end */
 	msleep(1000);	/* the worker is through with what step 5 left it */
@@ -852,6 +1023,7 @@ static int __init contig_test(void)
 	flush_delayed_fput();
 	lru_add_drain_all();
 	drain_all_pages(mz);
+	last_blocks_test();
 	i = zone_page_state(mz, NR_FREE_PAGES);
 	CHECK(i + 256 >= before, "%lu pages free, %lu before", i, before);
 	CHECK(area_in_use() < 256, "%lu pages of the area still in use", area_in_use());
