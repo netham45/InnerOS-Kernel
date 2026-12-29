@@ -433,13 +433,14 @@ def pieces():
 
 def way_to_display(before=None, after=0):
     """Whether the fullscreen game's pictures go to the display themselves within 15 s, and go on doing so for 3 s: the compositor's log has a line
-    for every change, composited and why. A new image is registered with the display first, so its first frames are composited.
+    for every change, composited and why, and none for a game whose first picture already goes there itself after a desktop whose pictures did.
     `before`: how many images in one piece there were before the game, for one so small that its own may lie in the areas. `after`: how long the log was then:
-    the desktop's own pictures go to the display themselves, too."""
+    the desktop's own pictures go to the display themselves, too, so without a line since then the game's images must be there as well."""
     end, since, way = time.monotonic() + 15, None, 'unknown'
     while time.monotonic() < end:
-        lines = re.findall(r'scanout path=([^\n]*) commit=(\d+)', (drive.RUN / 'gpud.log').read_bytes()[after:].decode(errors='replace'))[-1:]
-        way, commit = lines[0] if lines else ('unknown', None)
+        log = (drive.RUN / 'gpud.log').read_bytes()
+        changed = re.findall(rb'scanout path=([^\n]*) commit=(\d+)', log[after:])[-1:]
+        way, commit = (x.decode() for x in (changed or re.findall(rb'scanout path=([^\n]*) commit=(\d+)', log)[-1:] or [(b'unknown', b'')])[0])
         if way != 'direct':
             since = None
         elif not since or since[0] != commit:
@@ -448,6 +449,9 @@ def way_to_display(before=None, after=0):
             # the test bed maps a scattered image as one, too: the guest says whether it really is one
             (areas, places), wrong = pieces()
             own = places if before is None else areas + places - before
+            if own < 3 and not changed and before is not None:
+                time.sleep(1)
+                continue
             return own >= 3, f'direct; screen images in one piece: {places} of games, {areas} in the areas' + ('' if before is None else f', {before} before it') + wrong
         time.sleep(0.2)
     return False, f'{way}, or not for 3 s'
