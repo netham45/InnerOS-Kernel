@@ -593,6 +593,48 @@
       "why": "Sony BFS map-cache insert: under the list's mutex it counts the new file and compares the count of files holding block maps (the preceding word) with this limit (128); unique in the text of 10.60 (0xb392c4 -> 0x27ad54c) and 13.60 (0xb3b880 -> 0x28d438c)."
     },
     {
+      "id": "ps5.func.bfs_map_find",
+      "deps": [],
+      "trunk": [
+        {"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 50 45 89 c5 49 89 ce 49 89 f4 48 89 55 d0 48 85 ff 74 06 4c 8b 7f 10 eb 03 45 31 ff 49 8d 5f 18 31 f6 31 d2 31 c9 48 89 df e8 ?? ?? ?? ?? 45 39 af", "take": "start"}
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "13.60 keeps the caller's buffer pointer on the stack instead of in r14.",
+          "steps": [
+            {"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 18 45 89 c5 49 89 f4 48 89 55 d0 48 89 4d c8 48 85 ff 74 06 4c 8b 7f 10 eb 03 45 31 ff 49 8d 5f 18 31 f6 31 d2 31 c9 48 89 df e8 ?? ?? ?? ?? 45 3b af", "take": "start"}
+          ]
+        }
+      ],
+      "validators": [
+        {"v": "func_start"},
+        {"v": "in_text"}
+      ],
+      "why": "BFS's lookup of a block map a file holds: it takes the inode's map lock (+0x18), then compares the wanted map type with that of the first of the inode's two places. 10.60 0xb38ff0, 13.60 0xb40b80."
+    },
+    {
+      "id": "ps5.func.bfs_map_store",
+      "deps": [],
+      "trunk": [
+        {"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 28 44 89 4d bc 44 89 45 d0 48 89 75 c8 49 89 cc 49 89 d5 8b 5d 10 48 85 ff 74 06 4c 8b 77 10 eb 03 45 31 f6 4d 89 ef 4a 8d 04 ad 00 00 00 00", "take": "start"}
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "13.60 has a larger frame and other registers for the same arguments.",
+          "steps": [
+            {"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 38 44 89 4d b4 44 89 45 cc 49 89 cc 49 89 d7 48 89 f3 44 8b 6d 10 48 85 ff 74 06 4c 8b 77 10 eb 03 45 31 f6 4a 8d 04 bd 00 00 00 00", "take": "start"}
+          ]
+        }
+      ],
+      "validators": [
+        {"v": "func_start"},
+        {"v": "in_text"}
+      ],
+      "why": "BFS's store of a block map: seven arguments, the last (the map type) from the stack, and the map's size from the number of entries times four. tests/ps5_bfs_map_limit_host.py reads its body. 10.60 0xb39110, 13.60 0xb40c90."
+    },
+    {
       "id": "ps5.func.bfs_fbc_sync",
       "deps": [],
       "trunk": [

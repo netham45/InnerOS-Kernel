@@ -17924,6 +17924,42 @@
       "notes": "Sony BFS int bfs_fbc_sync(fs|NULL): writes every dirty free-block-bitmap cache (bfs_sync 0xcaa20b, single-block write 0xc4b3f2); the core calls it after batch host writes (dev_blk_file.c). 13.60: 0x8a8040."
     },
     {
+      "id": "ps5.func.bfs_map_find",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb38ff0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 380,
+          "symbol": "PS5_FW_PS5_FUNC_BFS_MAP_FIND"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "int (void *vp, u64 block, int *at, void **map, int type): the block map of `type` (1: 16,384 blocks) a BFS file holds for `block`; copies 64 KiB to *map, or sets *map if it is NULL; 0 = found, 2 = not held. Takes the inode's map lock.",
+      "optional": "keeping the block maps of the disk files"
+    },
+    {
+      "id": "ps5.func.bfs_map_store",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb39110",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 380,
+          "symbol": "PS5_FW_PS5_FUNC_BFS_MAP_STORE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "void (void *vp, u64 first, u64 blocks, const void *map, int at, int dirty, int type): BFS takes a copy of a block map for the one of that type the file holds. Takes the inode's map lock, allocates with M_WAITOK.",
+      "optional": "keeping the block maps of the disk files"
+    },
+    {
       "id": "ps5.func.bridgenet_dofileread",
       "kind": "func",
       "space": "text",
