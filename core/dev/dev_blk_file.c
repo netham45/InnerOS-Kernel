@@ -78,8 +78,7 @@ struct file_bsync {
 #define FILE_CHUNK_IOVS (DEV_BLK_MAX_SEGMENTS + BLKC_WRITE_CALL_BLOCKS + 2)     /* the assembled images of one call */
 /* Sony's BFS holds block maps for at most 128 files on the whole console.  Past that, loading a map evicts the oldest file's while holding the volume's one map buffer,
  * and two such loads deadlock every map load on the volume for good (blkc_map_turn_take).  The part files of all disks together may be 120, so the limit is raised to 256
- * while a disk exists (each further file costs at most two 64 KiB maps: 16 MiB of console memory).  A file has one map at a time unless it is bigger than 32 GiB; the core
- * keeps copies of the others itself (struct blkc_maps). */
+ * while a disk exists (each further file costs at most two 64 KiB maps: 16 MiB of console memory). */
 #define FILE_BFS_MAP_FILES 128
 #define FILE_BFS_MAP_FILES_RAISED 256
 /* Row neighbours probed after a failed read (file_probe). */
@@ -99,10 +98,7 @@ struct file_part {
     u64 sgen;                    /* highest wgen observed before a successful fsync started; wgen == sgen means nothing to sync */
     u64 dirty_since_ns;          /* lkl_mw_now() of the oldest such write no successful fsync has covered yet; 0 = none (blkdiag dur) */
     u64 ra_next;                 /* under the disk's gate.lock: where the last read of the part ended (BFS reads ahead past it) */
-    u32 win;                     /* under the disk's gate.lock: the map window + 1 BFS holds for the file */
-    u32 filling;                 /* under the disk's gate.lock: write calls under way that may allocate blocks: the file's maps are neither copied nor handed back */
-    void *bfs;                   /* the file for lkl_target_bfs_map_get and _put; NULL = its maps can't be had */
-    struct blkc_map *maps;       /* [windows] the copies of the file's maps; NULL = one map covers the whole file, or bfs == NULL */
+    u32 win[2];                  /* under the disk's gate.lock: the map windows + 1 BFS holds for the file, most recent first */
     u32 wbusy;                   /* under the disk's gate.lock: writes and fsyncs of the file under way (Sony's file lock: reads of it wait at the gate) */
     u8 ra_on;                    /* under the disk's gate.lock: the current sequential stream has been charged its read-ahead */
     u8 loading;                  /* under the disk's gate.lock: one of its maps is being loaded */
@@ -181,22 +177,8 @@ struct blkc_cache {
     u32 free_seq, free_waiters;  /* a writer that found every slot busy */
     struct blkc_slot *hash[BLKC_HASH];
 };
-/* Copies of the block maps BFS drops (dev_blk_cache.inc), all under gate.lock except the data of the file `busy` names. */
-struct blkc_chunk;
-struct blkc_maps {
-    struct blkc_map *map;        /* one per window of every file that has more than one; NULL = no copies */
-    u32 nmap, nchunk;
-    int ready;                   /* chunk[] was allocated, or there is no room for it (nchunk == 0) */
-    struct blkc_chunk *chunk;    /* the packed maps */
-    u32 free, nfree;             /* the free chunks: index + 1 of the first */
-    struct blkc_map *head, *tail;        /* the copies, most recently used first */
-    u32 *scratch;                /* one map, unpacked */
-    struct file_part *busy;      /* a map of this file is being copied or handed back: owns scratch */
-    u32 seq, waiters;            /* seq: bumped and woken when `busy` ends */
-};
 struct blkc_gate {
     void *lock;                  /* a few instructions at a time */
-    struct blkc_maps *copies;    /* NULL: innerhostfs */
     u32 blocks, wblocks, maps, slow;     /* charged to running calls: blocks of reads, blocks of writes, map loads; calls that gave their share back */
     u8 bfs;                      /* the files are on Sony's BFS: its block maps, its file lock and its reading ahead cost what dev_blk_cache.inc says; elsewhere there are none */
     struct blkc_ticket *rq, *wq, *run;
@@ -218,7 +200,6 @@ struct file_ctx {
     u8 swap;
     struct blkc_cache cache;
     struct blkc_gate gate;
-    struct blkc_maps copies;
     u64 wgen;                    /* atomic: completed host write calls of the disk */
     u64 sgen;                    /* atomic: highest wgen observed before a successful fsync of any part started (on an M.2 volume an fsync flushes the drive) */
     struct file_block_stats stats;
@@ -236,44 +217,6 @@ struct file_ctx {
 };
 
 __attribute__((weak)) volatile int *lkl_target_bfs_map_list(void) { return NULL; }      /* ps5_hostbe.c: { files holding block maps, the most there may be } */
-/* ps5_hostbe.c.  The BFS file behind an open one (its maps can be had while it stays open), or NULL.  _get: copy the map BFS holds of the GiB that starts at 64 KiB block
- * `base` to `map` (NULL: only ask) and tell where on the disk it lies; 0 = BFS doesn't hold it.  _put: BFS takes a copy of `map` as the file's map, for the one it holds. */
-__attribute__((weak)) void *lkl_target_bfs_file(void *fp) { (void)fp; return NULL; }
-__attribute__((weak)) int lkl_target_bfs_map_get(void *bfs, u64 base, u32 *map, int *at) { (void)bfs; (void)base; (void)map; (void)at; return 0; }
-__attribute__((weak)) void lkl_target_bfs_map_put(void *bfs, u64 base, const u32 *map, int at) { (void)bfs; (void)base; (void)map; (void)at; }
-
-/* The three above for a part file; in test builds with the disk model, the model's. */
-static void *
-file_bfs_file(const struct file_ctx *c, u32 part)
-{
-#if LKL_CORE_TEST
-    if (lkl_core_user_option("blk_bfs", 0) != 0)
-        return (void *)(unsigned long)blk_bfs_key((int)c->health->unit, part);
-#endif
-    return lkl_target_bfs_file(c->part[part].fp);
-}
-
-static int
-file_map_get(const struct file_part *p, u64 base, u32 *map, int *at)
-{
-#if LKL_CORE_TEST
-    if (lkl_core_user_option("blk_bfs", 0) != 0)
-        return blk_bfs_map_get((u64)(unsigned long)p->bfs, base, map, at);
-#endif
-    return lkl_target_bfs_map_get(p->bfs, base, map, at);
-}
-
-static void
-file_map_put(const struct file_part *p, u64 base, const u32 *map, int at)
-{
-#if LKL_CORE_TEST
-    if (lkl_core_user_option("blk_bfs", 0) != 0) {
-        blk_bfs_map_put((u64)(unsigned long)p->bfs, base, map, at);
-        return;
-    }
-#endif
-    lkl_target_bfs_map_put(p->bfs, base, map, at);
-}
 
 /* Raise (or restore) the word that bounds BFS's list of files holding block maps.  Only Sony's own value is replaced. */
 static void
@@ -1107,8 +1050,6 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
             struct blkc_ticket own, map, *tk = (struct blkc_ticket *)(void *)r->wtok;
             const u32 blocks = (u32)(b1 - b0 + 1);
 
-            if (hole)
-                blkc_fill_begin(&c->gate, p, ch->off, ch->len);
             if (tk != NULL && tk->granted)          /* not given back by a FUA sync before a retry */
                 blkc_write_call(tk, blocks, last && ch->calls == 0);
             else
@@ -1117,8 +1058,6 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
             blkc_part_busy(&c->gate, p, 1);
             error = file_xfer(c, &t, part, ch->len, ch->off, FX_WRITE, NULL, NULL);
             blkc_part_busy(&c->gate, p, -1);
-            if (hole)
-                blkc_fill_end(&c->gate, p);
             blkc_end(&map);
             if (tk == &own)
                 blkc_end(tk);
@@ -2069,10 +2008,7 @@ file_open(void *ctx)
      * remaining fget references are dropped by release(). */
     for (u32 i = 0; i < c->nparts; i++) {
         int kfd = -1;
-        int error;
-
-        c->part[i].bfs = file_bfs_file(c, i);
-        error = DK(finstall)(dev_curthread(), c->part[i].fp, &kfd, 0, NULL);
+        int error = DK(finstall)(dev_curthread(), c->part[i].fp, &kfd, 0, NULL);
 
         if (error != 0) {
             for (u32 j = 0; j < i; j++) {
@@ -2088,7 +2024,6 @@ file_open(void *ctx)
         DEV_ATOMIC_ADD(&file_fds.unref, 1);
         c->part[i].fp = NULL;
     }
-    blkc_maps_init(c);
     return 0;
 }
 
@@ -2188,7 +2123,6 @@ file_release(void *ctx)
     if (c->gate.lock != NULL)
         lkl_host_hlock_free(c->gate.lock);
     blkc_cache_fini(&c->cache);
-    blkc_maps_fini(&c->copies);
     for (u32 i = 0; i < c->nparts; i++) {
         dev_free(c->part[i].alloc);
         if (c->part[i].smx != NULL)

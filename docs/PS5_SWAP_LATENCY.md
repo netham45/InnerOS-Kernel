@@ -75,8 +75,6 @@ Console samples (live pf95b log): a host read sleeps on `BfsClSs2` 34-74 % (BFS 
   read: a 4 GiB part misses half the time, an 8 GiB one three times in four.  Stripe parts are `ceil(size / 8 GiB)` (minimum 8, `LKL_BOOT_STRIPE_MAX_PART_BYTES`, `ps5wl_boot_core.c` `expected`):
   **the swap set (8 parts) is under the line while the swap is <= 16 GiB (1.5 GiB per part at 12 GiB)**; the root set of the BL4 log has **40 parts** of up to 8 GiB, i.e. up to 8 leaves per part
   against two cached windows.  That fits the 43 % of read wait that is `bfstmpbu` + `BfsIpInd`.
-  **Corrected 2026-12-29:** the second place only takes maps of type 2 (the upper level of a kind 3 file), so a file has **one** window of 1 GiB, and a 2 GiB part misses too.  The core now keeps
-  copies of the maps and hands them back (`docs/PS5_BLK_WRITEBACK.md`, "Block maps").
 * **Limit found on the console (pf197):** a 320 GiB root made as 160 parts of 2 GiB plus swap wedged the install: from ~2 minutes in, every host write stayed asleep in BFS (`bfstmpbu`, `BfsClSs2`,
   `nsid1_wa`, `a53iowcm`), `blkdiag` froze with `running_calls=7 posted=24 deferred=16`, no host call completed for over 46 s.  That is more than the 128 files the map cache holds; the core now refuses
   more than `LKL_BOOT_STRIPE_MAX_FILES` (120) part files at BOOT, the launcher keeps a root to 96 files (part size grows from 2 toward 8 GiB: 320 GiB = 96 parts of ~3.3 GiB), swap to 16, growth to 104 in all.

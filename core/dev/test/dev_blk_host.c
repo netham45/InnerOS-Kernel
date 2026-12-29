@@ -275,9 +275,7 @@ void lkl_host_irq_raise(int src)
     pthread_mutex_lock(&g_irq_m); pthread_cond_signal(&g_irq_c); pthread_mutex_unlock(&g_irq_m);
 }
 void lkl_host_irq_run(int src) { g_irq[src].fn(g_irq[src].arg); }
-static uint32_t *g_trigger_word;                          /* the replay sleeps on it */
-void lkl_host_wake(const void *word);
-int lkl_trigger_irq(int irq) { (void)irq; atomic_fetch_add(&g_trigger_count, 1); if (g_trigger_word) { __atomic_add_fetch(g_trigger_word, 1, __ATOMIC_SEQ_CST); lkl_host_wake(g_trigger_word); } return 0; }
+int lkl_trigger_irq(int irq) { (void)irq; atomic_fetch_add(&g_trigger_count, 1); return 0; }
 
 static int g_irq_free_next = 1, g_running;
 int lkl_get_free_irq(const char *u) { (void)u; g_irq_numbers_used++; return g_irq_free_next++; }
@@ -352,22 +350,21 @@ struct mock_uio { struct iovec *uio_iov; int uio_iovcnt; off_t uio_offset; ssize
 struct mock_file { int real_fd; int refs; };
 
 #define KFD_BASE 100
-#define MOCK_FILES 104
-static struct mock_file *g_kproc_table[MOCK_FILES];       /* the kproc "lkl" descriptor table */
-static struct mock_file g_files[MOCK_FILES];
+static struct mock_file *g_kproc_table[32];       /* the kproc "lkl" descriptor table */
+static struct mock_file g_files[36];
 static _Atomic int g_fdrop_count, g_close_count, g_close_in_worker, g_finstall_count, g_bad_td, g_segflg_bad;
 static int g_fget_err, g_finstall_err;
 
 struct inject { int err; int skip; int count; };      /* err returned (no progress) for `count` calls after `skip` */
 static struct inject g_inj_read, g_inj_write, g_inj_fsync;
 struct rfail { int err; long lo, hi; };
-static struct rfail g_rf[MOCK_FILES];                         /* persistent read failure of one mock file (g_files index): every read that overlaps [lo, hi) returns err */
+static struct rfail g_rf[36];                         /* persistent read failure of one mock file (g_files index): every read that overlaps [lo, hi) returns err */
 static _Atomic int g_max_chunk;                       /* 0 = unlimited bytes per call */
 static _Atomic long g_read_calls, g_write_calls, g_fsync_calls;
 static _Atomic int g_max_write_iovs;
 static _Atomic long g_event_seq; static long g_ev_write_start[8], g_ev_write_end[8], g_ev_fsync[8];
 static _Atomic int g_ev_n_write, g_ev_n_fsync;
-static _Atomic int g_fsync_by_file[MOCK_FILES];                 /* fsync calls per mock file (g_files index) */
+static _Atomic int g_fsync_by_file[36];                 /* fsync calls per mock file (g_files index) */
 static _Atomic int g_fsync_delay_us, g_fsync_active, g_fsync_peak;
 static int g_ev_fsync_file[8];                          /* which mock file the n-th logged fsync hit */
 static _Atomic int g_write_delay_us;
@@ -413,7 +410,7 @@ static int take_inject(struct inject *i)
  * The rule under test: a thread that completed a risky call makes no other host call (read, write, fsync) before its ticket is cleared (g_bfs_viol counts violations), and when the
  * request is acknowledged nothing is outstanding (completed == cleared).  Disabled unless g_bfs_model is set. */
 static _Atomic int g_bfs_model, g_bfs_sync_delay_us, g_bfs_sync_active, g_bfs_sync_peak;
-static _Atomic unsigned long long g_bfs_map[MOCK_FILES];          /* per mock file: blocks BFS has mapped (blocks < 64) */
+static _Atomic unsigned long long g_bfs_map[36];          /* per mock file: blocks BFS has mapped (blocks < 64) */
 static _Atomic long g_bfs_completed, g_bfs_cleared, g_bfs_viol, g_bfs_sync_calls, g_bfs_sync_bad;
 static struct inject g_inj_sync;
 static pthread_mutex_t g_bfs_m = PTHREAD_MUTEX_INITIALIZER;
@@ -449,7 +446,7 @@ static struct mock_file *mock_lookup(void *td, int fd)
 {
     struct mock_td *t = td;
     if (t != t_td || !t->is_worker) atomic_fetch_add(&g_bad_td, 1);   /* I/O must run on a worker with curthread */
-    if (fd < KFD_BASE || fd >= KFD_BASE + MOCK_FILES) return NULL;
+    if (fd < KFD_BASE || fd >= KFD_BASE + 32) return NULL;
     return g_kproc_table[fd - KFD_BASE];
 }
 
@@ -457,7 +454,7 @@ static _Thread_local int t_write_slot = -1;
 static int mock_io_inner(void *td, int fd, struct mock_uio *u, off_t off, int is_write);
 static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write)
 {
-    struct mock_file *f = (fd >= KFD_BASE && fd < KFD_BASE + MOCK_FILES) ? g_kproc_table[fd - KFD_BASE] : NULL;
+    struct mock_file *f = (fd >= KFD_BASE && fd < KFD_BASE + 32) ? g_kproc_table[fd - KFD_BASE] : NULL;
     int risky = 0, rc;
 
     bfs_check_ticket();                                      /* any host call of a thread that completed a risky call needs its sync first */
@@ -603,7 +600,7 @@ static int mock_kern_fsync(void *td, int fd, _Bool full)
 }
 static int mock_kern_close(void *td, int fd)
 {
-    struct mock_file *f = (fd >= KFD_BASE && fd < KFD_BASE + MOCK_FILES) ? g_kproc_table[fd - KFD_BASE] : NULL;
+    struct mock_file *f = (fd >= KFD_BASE && fd < KFD_BASE + 32) ? g_kproc_table[fd - KFD_BASE] : NULL;
     atomic_fetch_add(&g_close_count, 1);
     if (td != (void *)t_td || !t_td->is_worker) atomic_fetch_add(&g_close_wrong_td, 1);   /* td == curthread (INVARIANTS) and a worker: the controller's own table is a different one */
     if (!f) return 9;
@@ -616,7 +613,7 @@ static int mock_fget(void *td, int fd, const void *rights, void **fpp)
 {
     (void)td; (void)rights;
     if (g_fget_err) return g_fget_err;
-    if (fd < 0 || fd >= MOCK_FILES || g_files[fd].real_fd < 0) return 9;
+    if (fd < 0 || fd >= 36 || g_files[fd].real_fd < 0) return 9;
     g_files[fd].refs++; *fpp = &g_files[fd]; return 0;
 }
 static int mock_finstall(void *td, void *fp, int *fd, int flags, void *fcaps)
@@ -624,7 +621,7 @@ static int mock_finstall(void *td, void *fp, int *fd, int flags, void *fcaps)
     (void)flags; (void)fcaps;
     if (td != (void *)t_td || !t_td->is_worker) atomic_fetch_add(&g_install_wrong_td, 1);   /* fdalloc: lim_cur asserts td == curthread */
     if (g_finstall_err) return g_finstall_err;
-    for (int i = 0; i < MOCK_FILES; i++)
+    for (int i = 0; i < 32; i++)
         if (!g_kproc_table[i]) { g_kproc_table[i] = fp; ((struct mock_file *)fp)->refs++; *fd = KFD_BASE + i; atomic_fetch_add(&g_finstall_count, 1); return 0; }
     return 24;
 }
@@ -839,7 +836,7 @@ static void reset_mocks(void)
     dev_blk_file_test_no_read_cache = 1;                    /* the read cache has its own tests (dev_blk_readcache_host.inc) */
     dev_blk_file_test_assume_allocated = 1;                 /* call-shape tests are not about BFS holes; the hole tests clear it */
     atomic_store(&g_bfs_model, 0); atomic_store(&g_bfs_sync_delay_us, 0); atomic_store(&g_bfs_sync_active, 0); atomic_store(&g_bfs_sync_peak, 0);
-    for (int i = 0; i < MOCK_FILES; i++) atomic_store(&g_bfs_map[i], 0);
+    for (int i = 0; i < 36; i++) atomic_store(&g_bfs_map[i], 0);
     atomic_store(&g_bfs_completed, 0); atomic_store(&g_bfs_cleared, 0); atomic_store(&g_bfs_viol, 0); atomic_store(&g_bfs_sync_calls, 0); atomic_store(&g_bfs_sync_bad, 0);
     memset(&g_inj_sync, 0, sizeof(g_inj_sync));
     memset((void *)g_fsync_by_file, 0, sizeof(g_fsync_by_file)); atomic_store(&g_fsync_delay_us, 0); atomic_store(&g_fsync_active, 0); atomic_store(&g_fsync_peak, 0);
@@ -2363,7 +2360,6 @@ extern void dev_blk_wlog_tick(void);
 #include "dev_blk_readcache_host.inc"                       /* the sub-block read cache */
 #include "dev_blk_diskpath_host.inc"                        /* joined reads, the gate, the swap page map */
 #include "dev_blk_fixes_host.inc"                          /* the gate, FLUSH, teardown, the swap layout */
-#include "dev_blk_maps_host.inc"                             /* copies of BFS's block maps; recorded reads replayed (DEV_BLK_REPLAY) */
 
 static void t_concurrent_reads(void)
 {
@@ -2593,7 +2589,7 @@ static void begin_flush_striped(struct drv *d)
     drv_probe(d, 0, 1, 1024);
 }
 
-static int fl_total_fsyncs(void) { int n = 0; for (int i = 0; i < MOCK_FILES; i++) n += atomic_load(&g_fsync_by_file[i]); return n; }
+static int fl_total_fsyncs(void) { int n = 0; for (int i = 0; i < 36; i++) n += atomic_load(&g_fsync_by_file[i]); return n; }
 
 static void fl_write_part(struct drv *d, int part, int type_flags)
 {
@@ -2930,7 +2926,7 @@ static void t_striped_part_layouts(void)
     for (unsigned c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
         const uint64_t size = cases[c].gib << 30;
         lkl_s32 fds[256];
-        const unsigned nfiles = cases[c].parts < 24 ? cases[c].parts : 24;      /* the mock descriptor table has 104 entries: bigger sets are refused before any is read */
+        const unsigned nfiles = cases[c].parts < 24 ? cases[c].parts : 24;      /* the mock descriptor table has 36 entries: bigger sets are refused before any is read */
         struct lkl_boot_stripe_set set = { .size = size, .part_count = cases[c].parts, .stripe_bytes = 1048576, .fds = fds };
         struct lkl_boot_disk disk = {
             .fd = 4, .flags = LKL_BOOT_F_DISK_SWAP | LKL_BOOT_F_DISK_STRIPED,
@@ -3709,10 +3705,6 @@ int main(void)
         t_striped_part_writers_and_short_read();
         goto finish;
     }
-    if (getenv("DEV_BLK_REPLAY")) {
-        t_replay(getenv("DEV_BLK_REPLAY"));
-        goto finish;
-    }
     if (getenv("DEV_BLK_LOAD_BENCH")) {
         t_load_bench();
         goto finish;
@@ -3889,9 +3881,6 @@ int main(void)
     t_fx_no_bfs_no_file_rules();
     t_fx_sync_locks_nounwind();
     t_fx_bfs_map_limit();
-    t_maps_given_back();
-    t_maps_beside_writes();
-    t_map_copied_beside_write();
     t_fx_reset_forgets_swapmap();
     t_swapmap();
     t_concurrent_reads();

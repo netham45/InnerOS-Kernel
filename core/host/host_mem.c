@@ -372,19 +372,13 @@ void *
 lkl_host_devbuf_alloc(unsigned long size)
 {
     const u64 n = ((u64)size + PAGE_SZ - 1) & ~(u64)(PAGE_SZ - 1);
-    u64 at = __atomic_load_n(&devbuf_used, __ATOMIC_RELAXED);
+    u64 at;
 
-    do
-        if (devbuf_kva == 0 || n > DEVBUF_BYTES - at)
-            return NULL;
-    while (!__atomic_compare_exchange_n(&devbuf_used, &at, at + n, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    return (void *)(unsigned long)(devbuf_kva + at);
-}
-
-unsigned long
-lkl_host_devbuf_left(void)
-{
-    return devbuf_kva == 0 ? 0 : (unsigned long)(DEVBUF_BYTES - __atomic_load_n(&devbuf_used, __ATOMIC_RELAXED));
+    if (devbuf_kva == 0 || n > DEVBUF_BYTES - devbuf_used)
+        return NULL;
+    at = devbuf_kva + devbuf_used;
+    devbuf_used += n;
+    return (void *)(unsigned long)at;
 }
 
 /* The GPU device's transfer buffer (core/dev/dev_gpu_virgl.inc): mapped below the disk buffers.  `keep` = the tail bytes taken; returns them with this one. */

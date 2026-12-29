@@ -261,7 +261,6 @@ static inline lkl_u64 lkl_ram_frame_pa(unsigned long i)
 
 /* The disk device's part of the donation (host_mem.c; NULL without donated RAM or when it is used up).  Never freed one by one. */
 void *lkl_host_devbuf_alloc(unsigned long size);
-unsigned long lkl_host_devbuf_left(void);
 int  lkl_host_devbuf_owns(const void *p);
 /* The GPU device's transfer buffer (host_mem.c): LKL_HOST_GPU_XFER_BYTES while the guest's RAM is reserved (donated memory when the donation has write-back memory to spare, else the kernel heap); NULL otherwise.
  * One user: the GPU worker's transfers, in pieces of at most this size. */

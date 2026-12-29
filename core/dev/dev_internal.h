@@ -474,7 +474,7 @@ void dev_blk_free(void *p);
 #if LKL_CORE_TEST
 /* dev_blk_model.inc: block commands the modelled Sony filesystem has issued. */
 struct dev_blk_model_stats {
-    u64 read_cmds, ahead_cmds, map_reads, map_waits, map_puts, map_wrong, write_cmds;
+    u64 read_cmds, ahead_cmds, map_reads, map_waits, write_cmds;
     u64 reading, reading_peak;          /* 64 KiB blocks of host reads under way (read-ahead included), now and at most */
 };
 void dev_blk_model_stats(struct dev_blk_model_stats *out);

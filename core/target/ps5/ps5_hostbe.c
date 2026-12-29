@@ -358,46 +358,6 @@ volatile int *lkl_target_bfs_map_list(void)
     return hb_text == 0 ? 0 : (volatile int *)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_DATA_BFS_MAP_LIMIT)) - 1;
 }
 
-/* The block maps of BFS files (dev_blk_cache.inc keeps copies of them), through BFS's own lookup and store, which take the file's map lock.  A map covers 16,384 blocks.  A file
- * has two places for maps, but the second is for type 2, the upper level of files over 32 GiB (the types are set when the inode is loaded: 10.60 0xb34aa6, 13.60 0xb3c502), so
- * it holds one of these at a time.  A disk file is reached through nullfs (/data), whose vnode names the one below it.  struct vnode: v_tag, v_op, v_data; struct null_node:
- * the hash link, then the vnode below. */
-#define BFS_MAP_BLOCKS 0x4000u
-#define BFS_MAP_TYPE 1
-struct bfs_vnode { const char *tag; void *op; void **data; };
-
-static int tag_is(const char *tag, const char *name)
-{
-    while (*tag == *name && *name != 0)
-        tag++, name++;
-    return *tag == *name;
-}
-
-void *lkl_target_bfs_file(void *fp)
-{
-    const struct bfs_vnode *vp;
-
-    if (hb_text == 0 || !ps5_fw_has(PS5_FW_PS5_FUNC_BFS_MAP_FIND) || !ps5_fw_has(PS5_FW_PS5_FUNC_BFS_MAP_STORE))
-        return 0;
-    vp = *(const struct bfs_vnode **)((char *)fp + ps5_fw(PS5_FW_PS5_OFF_FILE_F_VNODE));
-    while (vp != 0 && tag_is(vp->tag, "null"))
-        vp = vp->data[2];
-    return vp != 0 && tag_is(vp->tag, "bfs") ? (void *)vp : 0;
-}
-
-int lkl_target_bfs_map_get(void *bfs, unsigned long long base, unsigned int *map, int *at)
-{
-    void *to = map;
-
-    return ((int (*)(void *, unsigned long long, int *, void **, int))(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_BFS_MAP_FIND)))(bfs, base, at, &to, BFS_MAP_TYPE) == 0;
-}
-
-void lkl_target_bfs_map_put(void *bfs, unsigned long long base, const unsigned int *map, int at)
-{
-    ((void (*)(void *, unsigned long long, unsigned long long, const void *, int, int, int))(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_BFS_MAP_STORE)))(
-        bfs, base, BFS_MAP_BLOCKS, map, at, 0 /* the disk has it */, BFS_MAP_TYPE);
-}
-
 /* Domain 0's whole counter record for the trail (core/entry/trail.c), 0x88 bytes from the reserve word at +0x74: FreeBSD's per-domain vmmeter, where the wire, active, inactive and laundry counts sit
  * beside free and reserve.  `d0lo=` shows the pool running out; these say which of them took it.  Two halves, one line each (a producer line holds 188 characters).  Plain loads, no lock, never sleeps. */
 static int d0_record_line(char *buf, unsigned long n, unsigned half)
