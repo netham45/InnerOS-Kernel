@@ -6,6 +6,7 @@
 #include "lkl_proc.h"
 #include "lkl_vec.h"
 #include "ps5_pri.h"
+#include "ps5_risk.h"
 #include "ps5_vitals.h"
 #include "ps5_ampr_diag.h"
 #include "../ps5_diag/ps5_panicdump.h"
@@ -2069,6 +2070,8 @@ pf_hb_emit(uint64_t w, int64_t off_us, uint64_t now)
         return;
     n += ps5_gauge_format(line + n, sizeof(line) - 2 - (unsigned)n, &g);
     n += ps5_ampr_diag_hb(line + n, sizeof(line) - 2 - (unsigned)n, stage == 3 || stage == 4 ? td : 0);
+    if (ps5_risk_format)
+        n += ps5_risk_format(line + n, sizeof(line) - 2 - (unsigned)n, now, PF_TSC_KHZ / 1000);
     line[n++] = '\n';
     lkl_host_pf_log_write(line, n);
 }
@@ -2090,6 +2093,8 @@ pf_hb_emit_nowin(uint64_t now)
         return;
     n += ps5_gauge_format(line + n, sizeof(line) - 2 - (unsigned)n, &g);
     n += ps5_ampr_diag_hb(line + n, sizeof(line) - 2 - (unsigned)n, 0);
+    if (ps5_risk_format)
+        n += ps5_risk_format(line + n, sizeof(line) - 2 - (unsigned)n, now, PF_TSC_KHZ / 1000);
     line[n++] = '\n';
     lkl_host_pf_log_write(line, n);
 }

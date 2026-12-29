@@ -16,6 +16,9 @@ with tempfile.TemporaryDirectory() as tmp:
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
     assert 'ps5_vitals host: OK' in out, out
     sample = next(l for l in out.splitlines() if l.startswith('SAMPLE ')).removeprefix('SAMPLE ')
+    subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-DLKL_TARGET_PS5=1', *INC, 'tests/ps5_risk_host.c', '-o', str(exe)],
+                   check=True, cwd=ROOT)
+    subprocess.run([str(exe)], check=True)
 
 # The parser the tools use reads exactly what the formatter writes.
 sys.path.insert(0, str(ROOT / 'ps5/pf'))

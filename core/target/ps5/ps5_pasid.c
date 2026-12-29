@@ -2,6 +2,7 @@
  * ps5_pasid.c - see ps5_pasid.h.  Position independent, no libc, no relocated static initialiser.
  */
 #include "ps5_pasid.h"
+#include "ps5_risk.h"
 #include "lkl_keep.h"
 
 typedef ps5_u64 __attribute__((may_alias)) pasid_u64a;
@@ -40,6 +41,7 @@ int lkl_target_pasid_free(void)
 unsigned lkl_target_vmspace_pasid_drop(void *vmspace)
 {
     volatile pasid_u32a *field;
+    volatile ps5_u64 *risk;
     unsigned pasid;
 
     if (vmspace == 0 || raw.unbind == 0)
@@ -48,6 +50,8 @@ unsigned lkl_target_vmspace_pasid_drop(void *vmspace)
     pasid = __atomic_exchange_n(field, 0u, __ATOMIC_ACQ_REL);          /* taken, not read: pmap_release must find 0 and never unbind it a second time (that would free a bit another vmspace owns) */
     if (pasid == 0)
         return 0;
+    risk = ps5_risk_begin(PS5_RISK_PASID);
     raw.unbind(pasid);
+    ps5_risk_end(risk);
     return pasid;
 }

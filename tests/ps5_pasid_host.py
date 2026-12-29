@@ -2,7 +2,7 @@
 """Host test of core/target/ps5/ps5_pasid.c: builds it with tests/ps5_pasid_host.c, runs it, then mutation-checks the test.
 
   baseline   gcc -O1 -std=gnu11 -Wall -Wextra -Werror (plain and -DLKL_SMP=1), runs the scripted model of Sony's PASID table (exit 0 required).
-  blob       the module alone compiles with the blob's freestanding flags and leaves only the firmware-table accessors undefined.
+  blob       the module alone compiles with the blob's freestanding flags and leaves only the firmware-table accessors and the weak per-CPU words undefined.
   image      when ~/ps5_kernel/kernel_1060.bin is readable (read-only): the unbind function, its allocator-state load and bitmap store, the pmap_release call site that gives the registry its field
              offset, and the two bind call sites (vmspace_fork, vmspace_exec) that make every guest vmspace hold a PASID still read the way ps5_pasid.h says.
   mutation   each deliberate break of the module must make the test fail (a surviving mutant fails this script).
@@ -95,8 +95,8 @@ def check_blob(tmp):
     if b.returncode:
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
-    undefined = set(x for x in nm if x != 'U')
-    return [] if undefined == set(['_GLOBAL_OFFSET_TABLE_', 'ps5_fw_scalars', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % sorted(undefined)]
+    undefined = set(x for x in nm if x not in ('U', 'w'))
+    return [] if undefined == set(['_GLOBAL_OFFSET_TABLE_', 'ps5_fw_scalars', 'ps5_fw_text', 'ps5_risk']) else ['undefined symbols in the blob build: %s' % sorted(undefined)]
 
 
 def registry_values():

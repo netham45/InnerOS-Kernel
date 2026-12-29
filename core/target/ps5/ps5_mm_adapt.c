@@ -2,6 +2,7 @@
  * ps5_mm_adapt.c - see ps5_mm_adapt.h.  Position independent, no libc.
  */
 #include "ps5_mm_adapt.h"
+#include "ps5_risk.h"
 #include "ps5_fw.h"
 #include "mm_pte.h"
 #include "lkl_kimports.h"
@@ -53,13 +54,24 @@ static int ps5_invalidate_local(void *pmap, ps5_u64 sva, ps5_u64 eva)
     return 1;
 }
 
+static void (*sony_invalidate_range)(void *, ps5_u64, ps5_u64);
+
+static void ps5_invalidate_range(void *pmap, ps5_u64 sva, ps5_u64 eva)
+{
+    volatile ps5_u64 *risk = ps5_risk_begin(PS5_RISK_FLUSH);
+
+    sony_invalidate_range(pmap, sva, eva);
+    ps5_risk_end(risk);
+}
+
 void ps5_mm_bind(const struct ps5_bases *b, const struct lkl_kimports *imp)
 {
     raw.pmap_enter = (int (*)(void *, ps5_u64, void *, ps5_u32, ps5_u32, ps5_u32))ps5_fw_text(PS5_FW_KIMPORTS_PMAP_ENTER, b);
     raw.pmap_remove = (void (*)(void *, ps5_u64, ps5_u64))ps5_fw_text(PS5_FW_KIMPORTS_PMAP_REMOVE, b);
     raw.invalidate_4k = (void (*)(void *, ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_4K, b);
     raw.invalidate_page = (void (*)(void *, ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_PG, b);
-    raw.invalidate_range = (void (*)(void *, ps5_u64, ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_RANGE, b);
+    sony_invalidate_range = (void (*)(void *, ps5_u64, ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_RANGE, b);
+    raw.invalidate_range = ps5_invalidate_range;
     raw.kernel_pmap = (void *)(b->text + ps5_fw(PS5_FW_PS5_DATA_KERNEL_PMAP));
     raw.invalidate_cache = (void (*)(void))ps5_fw_text(PS5_FW_PS5_FUNC_ALL_CORE_INSTRUCTION, b);
     raw.change_attr = (int (*)(ps5_u64, ps5_u64, int))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_CHANGE_ATTR, b);

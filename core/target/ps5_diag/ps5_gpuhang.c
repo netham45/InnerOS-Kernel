@@ -8,6 +8,7 @@
  */
 #include "ps5_gpuhang.h"
 #include "../ps5/ps5_fw.h"
+#include "../ps5/ps5_risk.h"
 
 #define GH_HIDDEN __attribute__((visibility("hidden")))
 extern int lkl_printf(const char *fmt, ...) GH_HIDDEN;
@@ -777,6 +778,7 @@ unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
     char text[GC_FAULT_TEXT_LEN + 1];
     char line[GC_LINE];
     ps5_u32 cp_stat = 0, pfp_hdr = 0, rptr = 0, stalled1 = 0, gcvm_lo = 0, gcvm_hi = 0;
+    volatile ps5_u64 *risk;
     int busy, mmio;
 
     if (!sink || !__atomic_load_n(&gh_installed, __ATOMIC_ACQUIRE))
@@ -821,6 +823,7 @@ unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
     s.gcvm = 0;
     if (mmio) {
         gh_lock();                                               /* one access sequence under the mutex every Sony GC register accessor takes */
+        risk = ps5_risk_begin(PS5_RISK_GPUREG);
         gh_sample_regs(base, &cp);
         cp_stat = gh_rd(base, R_CP_STAT);
         pfp_hdr = gh_rd(base, R_CP_PFP_HDR_DUMP);
@@ -829,6 +832,7 @@ unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
         s.gcvm = gh_rd(base, R_GCVM_FAULT_STAT);
         gcvm_lo = gh_rd(base, R_GCVM_FAULT_ADDR_LO);
         gcvm_hi = gh_rd(base, R_GCVM_FAULT_ADDR_HI);
+        ps5_risk_end(risk);
         gh_unlock();
     } else {
         cp.grbm = 0;

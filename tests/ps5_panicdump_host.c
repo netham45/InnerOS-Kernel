@@ -382,10 +382,12 @@ static void t_thread_stop(volatile ps5_u32 *word)
 }
 static int t_sleep_ms(volatile ps5_u32 *word, ps5_u32 ms) { (void)ms; usleep(200); return *word == 0; }
 
+static ps5_u64 t_wall(void) { return 1798528245; }
+
 static void install_env(void)
 {
     memset(&pd_e, 0, sizeof(pd_e));
-    pd_e.rdtsc = t_rdtsc; pd_e.sfence = t_sfence; pd_e.uc_copy = t_uc_copy; pd_e.uc_store32 = t_uc_store32; pd_e.cr = t_cr; pd_e.irq = t_irq; pd_e.pause = t_pause;
+    pd_e.rdtsc = t_rdtsc; pd_e.wall = t_wall; pd_e.sfence = t_sfence; pd_e.uc_copy = t_uc_copy; pd_e.uc_store32 = t_uc_store32; pd_e.cr = t_cr; pd_e.irq = t_irq; pd_e.pause = t_pause;
     pd_e.idle = t_idle; pd_e.kptr_ok = t_kptr_ok; pd_e.curthread = t_curthread; pd_e.cpuid = t_cpuid; pd_e.thread_info = t_thread_info;
     pd_e.icc_crash = t_icc_crash; pd_e.icc_send = t_icc_send; pd_e.icc_prefix = t_icc_prefix; pd_e.bufshutdown = t_bufshutdown; pd_e.dounmount = t_dounmount;
     pd_e.mtx_lock = t_mtx_lock; pd_e.mtx_unlock = t_mtx_unlock; pd_e.nvme_final = t_nvme_final; pd_e.stop_guest = t_stop_guest; pd_e.stop_hostio = t_stop_hostio;
@@ -843,6 +845,18 @@ static void test_mode_and_hooks(void)
     memcpy(&slot, image + PD_PAD_SLOT, 8);
     assert(slot == (uint64_t)(uintptr_t)&pd_desc && pd_desc.magic == PD_DESC_MAGIC && pd_desc.entry && pd_desc.stack_top == (uint64_t)(uintptr_t)(pd_stack + PD_STACK_BYTES));
     assert(ps5_panicdump_mode() == PDF_MODE_PARK);                      /* the default */
+    {   /* each start leaves its mark at the region's end, and nothing else in the region */
+        struct pdf_mark m;
+        const uint8_t *region = fcbuf + 0x1000;
+        unsigned i;
+
+        memcpy(&m, region + PDF_MARK_OFF, sizeof(m));
+        assert(m.magic == PDF_MARK_MAGIC && m.wall == 1798528245 && m.crc == pdf_crc32_final(pdf_crc32_update(PDF_CRC_INIT, &m, offsetof(struct pdf_mark, crc))));
+        for (i = 0; i < PDF_MARK_OFF; i++)
+            assert(region[i] == 0xa5);
+        memset(fcbuf + 0x1000 + PDF_MARK_OFF, 0, sizeof(m));
+        assert(ps5_panicdump_arm(&b) == 0 && !memcmp(region + PDF_MARK_OFF, "LKMARK01", 8));      /* PREPARE again after a HALT */
+    }
     memcpy(p2, image + 0xaff5e0, 11);
     assert(p2[0] == 0x31 && p2[1] == 0xc0 && p2[2] == 0xc3 && p2[3] == 0xe5);     /* PARK: other CPUs keep running */
     assert(ps5_panicdump_set_mode(PDF_MODE_IMMEDIATE) == 0 && ps5_panicdump_mode() == PDF_MODE_IMMEDIATE);

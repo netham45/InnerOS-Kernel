@@ -99,6 +99,18 @@ struct pdf_section {
 #define PDF_S_PFPATHS       11u                         /* struct pdf_pf_hdr + path table (pdf_pf_path entries) */
 #define PDF_S_NOTES         12u                         /* struct pdf_notes: mode, timing, step counters of the writer itself */
 
+/* The mark: the core writes it into the region's last bytes at each start.  The next boot reads it to learn whether the memory outlives the way the console went off; a dump that fills the region
+ * takes its place. */
+#define PDF_MARK_OFF        (PDF_REGION_LEN - 0x20u)
+#define PDF_MARK_MAGIC      0x31304b52414d4b4cull       /* bytes "LKMARK01" */
+struct pdf_mark {
+    uint64_t magic;
+    uint64_t wall;                                      /* seconds since 1970, the console's clock */
+    uint64_t tsc;
+    uint32_t crc;                                       /* over the bytes before it */
+    uint32_t rsvd;
+};
+
 /* stage-2 block at PDF_OFF_S2 (not checksummed) */
 #define PDF_S2_GUEST        0u                          /* guest stopped */
 #define PDF_S2_HOSTIO       1u                          /* host block + socket I/O stopped, host files closed */

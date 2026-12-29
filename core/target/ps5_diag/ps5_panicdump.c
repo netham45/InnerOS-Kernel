@@ -73,6 +73,7 @@ struct pd_tinfo {
 
 struct pd_env {
     ps5_u64 (*rdtsc)(void);
+    ps5_u64 (*wall)(void);                                                       /* seconds since 1970 */
     void (*sfence)(void);
     void (*uc_copy)(ps5_u64 dst, const void *src, ps5_u32 n, ps5_u32 wide);      /* FCRAM write */
     void (*uc_store32)(ps5_u64 dst, ps5_u32 v);                                  /* one aligned dword to FCRAM */
@@ -1130,6 +1131,7 @@ int ps5_panicdump_set_mode(unsigned mode)
 #ifndef PS5_PANICDUMP_HOST_TEST
 /* ---- the real environment ------------------------------------------------------------------------------------------------------------------------------------------- */
 #include "lkl_kabi.h"
+#include "lkl_kimports.h"
 #include "../ps5/ps5_vitals.h"
 
 extern struct lkl_kabi lkl_core_kabi PD_HIDDEN;
@@ -1141,6 +1143,7 @@ extern unsigned long host_thread_create_named(void (*fn)(void *), void *arg, con
 extern int host_thread_join_handle(unsigned long tid) PD_HIDDEN;
 extern int lkl_host_wait_ms_teardown(unsigned *word, unsigned val, unsigned timeout_ms) PD_HIDDEN;
 extern void lkl_host_wake(const void *word) PD_HIDDEN;
+extern struct lkl_kimports lkl_core_imports PD_HIDDEN;
 extern void ps5_vitals_snapshot(struct ps5_vitals *v) __attribute__((weak));
 extern int lkl_pf_panic_view(struct ps5_pd_pfview *v) __attribute__((weak));
 extern int ps5_pf_priority(const char *role, unsigned priority) __attribute__((weak));
@@ -1157,6 +1160,14 @@ static ps5_u64 r_rdtsc(void)
 
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return ((ps5_u64)hi << 32) | lo;
+}
+
+static ps5_u64 r_wall(void)
+{
+    struct { long long sec, nsec; } ts;
+
+    lkl_core_imports.nanotime(&ts);
+    return (ps5_u64)ts.sec;
 }
 
 static void r_sfence(void)
@@ -1383,6 +1394,7 @@ static int r_sleep_ms(volatile ps5_u32 *word, ps5_u32 ms)
 static void pd_env_real(void)
 {
     pd_e.rdtsc = r_rdtsc;
+    pd_e.wall = r_wall;
     pd_e.sfence = r_sfence;
     pd_e.uc_copy = r_uc_copy;
     pd_e.uc_store32 = r_uc_store32;
@@ -1414,11 +1426,26 @@ static void pd_env_real(void)
 }
 #endif
 
+static void pd_mark(void)
+{
+    const ps5_u64 base = pd_fcram_base();
+    struct pdf_mark m = { .magic = PDF_MARK_MAGIC };
+
+    if (base == 0)
+        return;
+    m.wall = pd_e.wall();
+    m.tsc = pd_e.rdtsc();
+    m.crc = pdf_crc32_final(pdf_crc32_update(PDF_CRC_INIT, &m, offsetof(struct pdf_mark, crc)));
+    pd_e.uc_copy(base + PDF_MARK_OFF, &m, sizeof(m), 0);
+    pd_e.sfence();
+}
+
 int ps5_panicdump_arm(const struct ps5_bases *b)
 {
     if (ps5_fw(PS5_FW_LOADER_PROFILE_FIRMWARE) != PD_FIRMWARE_1060)
         return 1;
     if (pd_c.armed) {                                                        /* PREPARE again after a HALT: the host layer is new, so is the rescue thread */
+        pd_mark();
         if (!pd_c.thread_up) {
             pd_c.stop = 0;
             pd_c.thread_up = pd_e.thread_start(pd_rescue, 0) == 0 ? 1u : 0u;
@@ -1457,6 +1484,7 @@ int ps5_panicdump_arm(const struct ps5_bases *b)
         pd_c.armed = 0;
         return 5;
     }
+    pd_mark();
     pd_wr64(pd_t(PD_PAD_SLOT), (ps5_u64)(unsigned long)&pd_desc);           /* last: the pad is live from here */
     lkl_printf("ps5: panicdump: armed mode=%u (0 park, 1 immediate, 2 graceful) pad=%llx desc=%llx stack=%llx\n", pd_c.mode, pd_t(PD_PAD_BASE), (ps5_u64)(unsigned long)&pd_desc,
                pd_desc.stack_top);
