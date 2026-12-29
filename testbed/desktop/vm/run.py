@@ -469,6 +469,16 @@ def windows():
     return good, seen
 
 
+def quiet(seconds=180):
+    """Waits until the desktop has finished starting: no more than 5 pictures a second for 5 s. Until then it draws up to 90, and a program's frames are fewer."""
+    end, still, last = time.monotonic() + seconds, 0, None
+    while still < 5 and time.monotonic() < end:
+        now = (drive.gpu_stats() or {}).get('sc_frames')
+        still = still + 1 if None not in (now, last) and now - last <= 5 else 0
+        last = now
+        time.sleep(1)
+
+
 def killed_waiting():
     """gpu_killed: a program is killed while its GPU work waits for a signal only it could give. Its memory and its context are gone within a second, and
     another program's work goes on."""
@@ -697,6 +707,8 @@ def main():
         if 'windows' in PARTS:
             row('vulkan_windows', *windows())
         if 'killed' in PARTS:
+            if 'steam' not in PARTS:
+                quiet()
             since = time.time()
             row('killed_program', *killed_waiting(), since)
         if 'frames' in PARTS:
