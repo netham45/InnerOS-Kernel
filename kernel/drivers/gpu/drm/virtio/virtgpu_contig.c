@@ -36,6 +36,7 @@
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/mmzone.h>
+#include <linux/mutex.h>
 #include <linux/page-isolation.h>
 #include <linux/page_idle.h>
 #include <linux/pagemap.h>
@@ -764,20 +765,30 @@ static struct page *contig_lend_locked(void)
 /*
  * 2 MiB of an area nobody uses for a game, not cleared, when there is nothing else.  Until programs have a swapchain's pieces only as the @last resort: the game's own
  * screen buffers would find the areas taken, and be composited.  NULL: all are in use, or do not empty.
+ *
+ * One caller at a time empties an area, and the others wait for its blocks: when four each emptied one of their own, for one block each, all of them moved 32 MiB into
+ * the 70 that were free, and it took 1.5 s.
  */
 struct page *virtio_gpu_contig_lend(bool last)
 {
-	unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);	/* what is moved out of one area must not go into the next */
-	struct page *block = NULL;
+	static DEFINE_MUTEX(emptying);
+	static unsigned long in_vain;	/* jiffies when somebody was through with all of them as the last resort, and none emptied */
+	const unsigned long came = jiffies;
+	struct page *block;
 	u64 cost[SLOTS];
+	bool waited;
 	int i;
 
 	if (!areas[0])
-		goto out;
+		return NULL;
+	waited = !mutex_trylock(&emptying);
+	if (waited)
+		mutex_lock(&emptying);
 	spin_lock(&contig.lock);
 	block = contig_lend_locked();
 	spin_unlock(&contig.lock);
-	if (block)
+	/* the one before may have had fewer blocks than there are waiters, or may not have been allowed to take an area */
+	if (block || (waited && (!last || (in_vain && !time_before(in_vain, came)))))
 		goto out;
 	for (i = 0; i < SLOTS; i++)
 		cost[i] = contig_cost(i);
@@ -816,7 +827,7 @@ struct page *virtio_gpu_contig_lend(bool last)
 				continue;
 			contig_claim(i);
 			spin_unlock(&contig.lock);
-			page = area_alloc(i, area_pages());
+			page = contig_empty(i, area_pages());
 			spin_lock(&contig.lock);
 			if (!page) {
 				contig_unclaim(i);
@@ -829,8 +840,10 @@ struct page *virtio_gpu_contig_lend(bool last)
 		bitmap_zero(p->lent, 512);
 	}
 	spin_unlock(&contig.lock);
+	if (!block && last)
+		in_vain = jiffies | 1;
 out:
-	memalloc_flags_restore(flags);
+	mutex_unlock(&emptying);
 	return block;
 }
 
