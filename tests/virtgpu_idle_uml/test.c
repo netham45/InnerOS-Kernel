@@ -164,8 +164,8 @@ static ssize_t gpu_write(struct file *file, const char __user *buf, size_t len, 
 
 static int gpu_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "%llu %llu %ld %ld %ld %ld %d\n", vgtt_idle(VGTT_GAME, false) >> 20, vgtt_idle(VGTT_DESKTOP, false) >> 20, vgtt_normal_spare() * 2, ngpu >> 8, nown >> 8,
-		   (long)totalreserve_pages >> 8, oom);
+	seq_printf(m, "%llu %llu %ld %ld %ld %ld %d %llu\n", vgtt_idle(VGTT_GAME, false) >> 20, vgtt_idle(VGTT_DESKTOP, false) >> 20, vgtt_normal_spare() * 2, ngpu >> 8, nown >> 8,
+		   (long)totalreserve_pages >> 8, oom, vgtt_idle(VGTT_GAME, true) >> 20);
 	return 0;
 }
 

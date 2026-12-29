@@ -1,6 +1,7 @@
 /*
  * PID 1 of the test kernel of tests/virtgpu_idle_uml_host.py.  Programs with memory and mapped files they use all the time, and others with memory they never touch again.
  *  1. What a game may take is all but the memory in use, and new memory counts as in use.
+ *     For a buffer it was promised, page cache in use counts, too, as program pages in use do where there is swap: without any it is the only thing Linux can free.
  *  2. A game takes all of that; the programs in use go on, and what they wrote is intact.
  *  3. When a program stops using its memory the game may take it seconds later; when it ends, at once.
  *  4. A game that reads files at RATE while it takes its buffers gets the memory they were read into.
@@ -48,7 +49,7 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf(" (errno %d)\n", errno); } } while (0)
 
-struct state { long idle, desktop, spare, gpu, kernel, reserve; int oom; };
+struct state { long idle, desktop, spare, gpu, kernel, reserve; int oom; long told; };
 static volatile struct { long rounds, worst_ms, bad, read; int rest; } *sh;
 
 static double now(void)
@@ -64,7 +65,7 @@ static struct state state(void)
 	struct state s = { 0 };
 	FILE *f = fopen("/proc/gpu", "r");
 
-	if (!f || fscanf(f, "%ld %ld %ld %ld %ld %ld %d", &s.idle, &s.desktop, &s.spare, &s.gpu, &s.kernel, &s.reserve, &s.oom) != 7)
+	if (!f || fscanf(f, "%ld %ld %ld %ld %ld %ld %d %ld", &s.idle, &s.desktop, &s.spare, &s.gpu, &s.kernel, &s.reserve, &s.oom, &s.told) != 8)
 		CHECK(0, "/proc/gpu");
 	fclose(f);
 	return s;
@@ -97,7 +98,7 @@ static void show(const char *what)
 {
 	struct state s = state();
 
-	printf("RESULT %-28s game=%ld desktop=%ld normal_spare=%ld gpu=%ld free=%ld anon=%ld file=%ld reserve=%ld\n", what, s.idle, s.desktop, s.spare, s.gpu, meminfo("MemFree:"),
+	printf("RESULT %-28s told=%ld game=%ld desktop=%ld normal_spare=%ld gpu=%ld free=%ld anon=%ld file=%ld reserve=%ld\n", what, s.told, s.idle, s.desktop, s.spare, s.gpu, meminfo("MemFree:"),
 	       meminfo("AnonPages:"), meminfo("Cached:") + meminfo("Buffers:"), s.reserve);
 }
 
@@ -417,17 +418,26 @@ int main(int argc, char **argv)
 	CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0 && mount("dev", "/dev", "devtmpfs", 0, NULL) == 0, "mount");
 	mlockall(MCL_CURRENT);
 	sh = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	swap_on("/dev/ubda");
 	mkdir("/cg", 0755);
 	mkdir("/sys", 0755);
 	CHECK(mount("sys", "/sys", "sysfs", 0, NULL) == 0, "sysfs");
 	CHECK(mount("cg", "/cg", "cgroup2", 0, NULL) == 0, "cgroup2");
 	put("/cg/cgroup.subtree_control", "+memory", 0);
 	if (argc > 1 && !strcmp(argv[1], "at_once")) {		/* the last part alone */
+		swap_on("/dev/ubda");
 		at_once();
 		printf("DONE %d\n", fails);
 		reboot(RB_POWER_OFF);
 	}
+	used = program(USED, 1);
+	sleep(12);
+	s = state();
+	all = meminfo("MemFree:") - s.reserve;
+	show("no swap");
+	CHECK(s.told >= all + CODE / 4, "%ld MiB, %ld of them free: page cache in use does not count for a buffer the game was promised", s.told, all);
+	CHECK(s.idle <= all + CODE / 4, "%ld MiB, %ld of them free: page cache in use counts for any buffer", s.idle, all);
+	end(used);
+	swap_on("/dev/ubda");
 	show("nothing runs");
 
 	cold = program(COLD, 0);

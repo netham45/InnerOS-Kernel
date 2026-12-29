@@ -278,7 +278,7 @@ long vgtt_normal_spare(void)
 u64 vgtt_idle(enum vgtt_class cls, bool told)
 {
 	struct zone *zone = idle_zone(ZONE_MOVABLE);
-	long swap = max(get_nr_swap_pages(), 0L), stolen, slab, low = 0;
+	long swap = max(get_nr_swap_pages(), 0L), stolen, slab, file, low = 0;
 	unsigned int age = vgtt_idle_min_age(cls), seq;
 	struct vgtt_idle_count c;
 	struct vgtt_mem m = { };
@@ -290,13 +290,14 @@ u64 vgtt_idle(enum vgtt_class cls, bool told)
 	} while (read_seqretry(&idle.lock, seq));
 
 	stolen = idle_events(PGSTEAL_ANON) - c.stolen;
-	m.file = vgtt_idle_cache(c.file_used[age - 1], global_node_page_state(NR_ACTIVE_FILE) + global_node_page_state(NR_INACTIVE_FILE));
+	for_each_zone(z)
+		low += low_wmark_pages(z);
+	file = global_node_page_state(NR_ACTIVE_FILE) + global_node_page_state(NR_INACTIVE_FILE);
+	m.file = told ? file - min(file / 2, low) : vgtt_idle_cache(c.file_used[age - 1], file);	/* in use: as si_mem_available */
 	m.anon = told ? idle_lru_anon() : vgtt_idle_left(c.anon[age - 1], c.lru, idle_lru_anon(), stolen);
 	m.owed = told ? 0 : c.owed + max(stolen - c.anon[0], 0L);
 	m.free = global_zone_page_state(NR_FREE_PAGES);
 	m.reserve = totalreserve_pages;
-	for_each_zone(z)
-		low += low_wmark_pages(z);
 	slab = global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) + global_node_page_state(NR_KERNEL_MISC_RECLAIMABLE);
 	m.slab = slab - min(slab / 2, low);		/* as si_mem_available: part of it is in use */
 	m.swap_ram = min_t(long, lkl_swap_free_in_ram(), swap);
