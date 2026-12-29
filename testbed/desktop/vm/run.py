@@ -7,7 +7,7 @@ bigger program takes everything, the desktop's programs come back, and the sessi
 next session is powered off from Linux's own menu.
 
 rows.json has one entry per rule: passed or not, and what was seen. A rule whose part didn't run is missing there, and check.py calls it "none".
-CONFIG["parts"] says which parts run: relaunch, steam, windows, killed, game, desktop, devices, close, poweroff."""
+CONFIG["parts"] says which parts run: relaunch, pins, steam, windows, killed, game, desktop, devices, close, poweroff."""
 import array
 import hashlib
 import json
@@ -220,6 +220,43 @@ def killed_session(disk):
         row('launch_again', False, '; '.join(bad))
         raise Dead('the core did not stop')
     return seen
+
+
+# ---- pinned programs ----------------------------------------------------------------------------------------------------------
+def pin(mode, app, tag, seen='0'):
+    """One call of the launcher's helper, as its manager makes it: root, outside of the login. Its exit code."""
+    call = shlex.join(['/bin/sh', '-c', CONFIG['pin_helper'], 'inneros-pin', mode, 'desktop', app, 'Pinned by the check', tag, seen])
+    out = guest(f"echo {USER} | sudo -S -p '' {call}; echo $?", 120)
+    return int(out.split()[-1]) if out else None
+
+
+def pin_start(app, tag):
+    end, seen = time.monotonic() + 300, '0'
+    while (rc := pin('wait', app, tag)) == 10 and time.monotonic() < end:
+        pass
+    while rc in (0, 10) and (rc := pin('start', app, tag, seen)) == 10 and time.monotonic() < end:
+        seen = '1'
+    return rc
+
+
+def pins():
+    """The desktop has just started Steam by itself, and Steam updates itself and starts again: the shortcut of a Steam game gives its address to the Steam that
+    stays. Nobody is logged in here, so no game starts. What Steam writes when it carries out an address is written in its place, and the helper sees it."""
+    guest('mkdir -p .local/share/applications && printf "[Desktop Entry]\\nType=Application\\nName=Pinned\\nExec=steam steam://rungameid/480\\n" > .local/share/applications/dg-pinned.desktop')
+    said = {}
+    first = pin_start('dg-pinned.desktop', 'aaaaaaaaaaaaaaaa')
+    # when the address was given, and whether the Steam that runs now, the one that opened the log, was there already or has it in its command
+    said['given'] = (guest('''log=.local/share/Steam/logs/console_log.txt; for i in $(seq 90); do grep -q "$(date +%F).*login window painted" $log && break; sleep 1; done; sleep 5
+        opened=$(date -d "$(grep "Console Log Start" $log | tail -1 | cut -c2-20)" +%s); given=$(journalctl --user -b -o short-unix --no-pager | grep "Started .* - Pinned by the check" | tail -1 | cut -d. -f1)
+        tr "\\0" " " < /proc/$(cat .steam/steam.pid)/cmdline | grep -q rungameid/480 && echo command || echo $((given - opened))''', 130) or 'no answer').strip()
+    reached = said['given'] == 'command' or re.fullmatch(r'\d+', said['given']) is not None
+    written = threading.Timer(8, guest, ("echo '[now] ExecuteSteamURL: \"steam://rungameid/480\"' >> .local/share/Steam/logs/console_log.txt",))
+    written.start()
+    said['codes'] = [first, pin_start('dg-pinned.desktop', 'bbbbbbbbbbbbbbbb')]
+    written.join()
+    said['program'] = [pin_start('org.kde.dolphin.desktop', 'cccccccccccccccc'), pin('watch', 'org.kde.dolphin.desktop', 'cccccccccccccccc')]
+    guest('systemctl --user stop app-org.kde.dolphin@cccccccccccccccc.service; true')
+    return reached and said['codes'] == [6, 0] and said['program'] == [0, 10], said
 
 
 # ---- Steam ----------------------------------------------------------------------------------------------------------------
@@ -703,6 +740,8 @@ def main():
             with open(f'/root/{tool}', 'rb') as f:
                 subprocess.run([*SSH, f'mkdir -p game game-files && cat > game/{tool} && chmod +x game/{tool}'], stdin=f, timeout=60, check=True)
         root('mount -o ro /dev/vdc /home/bazzite/game-files')
+        if 'pins' in PARTS:
+            row('pins', *pins())
         if 'steam' in PARTS:
             step('start Steam', app('steam', 'steam'), changes=False)
             closes = steam_opens()

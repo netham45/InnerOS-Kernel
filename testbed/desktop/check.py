@@ -91,6 +91,7 @@ RULES = {
     'launch_again': 'a launch over a killed, frozen session',
     'clock': 'the clock is right at the start',
     'wallpaper': 'the desktop has its wallpaper, one picture of 34 MB',
+    'pins': "a pinned game's start reaches Steam while Steam is starting, and a pinned program starts",
     'steam': 'Steam opens and downloads',
     'game_gpu': 'a game gets the real GPU, on the desktop and in Steam\'s container',
     'vulkan_windows': 'a Vulkan window shows its picture',
@@ -132,7 +133,7 @@ RULES = {
     'crashes': 'no program crashed or was killed',
     'kernel_quiet': 'the kernel stays quiet',
 }
-PARTS = ('relaunch', 'steam', 'windows', 'killed', 'frames', 'proton', 'game', 'desktop', 'devices', 'close', 'poweroff')
+PARTS = ('relaunch', 'pins', 'steam', 'windows', 'killed', 'frames', 'proton', 'game', 'desktop', 'devices', 'close', 'poweroff')
 TIMED = {'steam', 'killed', 'proton', 'game'}       # these have kvmhost to themselves
 NOT_COVERED = "a real PS5 GPU and its driver, Sony's scheduler and disk, the PS5 loader and the launcher, Proton 11.0"
 
@@ -580,7 +581,7 @@ def session(core, frontend, usbipd, a, parts, beside):
     """beside() is called when others may work beside it again."""
     deployment = json.loads(kvm(f'cat {STORE}/image/deployment.json').stdout)
     ostree, mounts = bazzite_boot(deployment)
-    config = {'core': core, 'frontend': frontend, 'usbipd': usbipd, 'parts': list(parts), 'game': json.loads(os.environ.get('TB_GAME') or '{}'), 'pads': '"--pad-input"' in git(ROOT, 'show', f'{a.core}:tools/lklctl/lklctl.c'), 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': GUEST_CPUS,
+    config = {'pin_helper': git(LAUNCHER, 'show', f'{a.launcher}:manager/src/pin-helper.sh'), 'core': core, 'frontend': frontend, 'usbipd': usbipd, 'parts': list(parts), 'game': json.loads(os.environ.get('TB_GAME') or '{}'), 'pads': '"--pad-input"' in git(ROOT, 'show', f'{a.core}:tools/lklctl/lklctl.c'), 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': GUEST_CPUS,
               'display': a.display, 'small': a.small, 'mounts': mounts, 'baseline': json.loads((HERE / 'game-baseline.json').read_text()),
               'stick_sha256': kvm(f'sha256sum < {STORE}/stick{SLOT}.img').stdout.split()[0], 'home_on_disk': deployment['root'].split('/deploy/')[0] + '/deploy/' +
               deployment['root'].split('/deploy/')[1].split('/')[0] + '/var/home/bazzite',
