@@ -136,20 +136,23 @@ def press(said, done):
 def copies(way):
     """`way`, and three seconds more of the fullscreen game's frames, counted: none may be copied. Two places do that. Our compositor draws a picture that the
     display can't take, and says so. Xwayland copies a frame into a picture of its own unless the game's window has exactly the size of the game's picture;
-    then KWin puts Xwayland's picture on the display (a virgl texture), and the count of the game's own there (Venus blobs) stands still."""
-    log, own, end = drive.RUN / 'gpud.log', lambda: (drive.gpu_stats() or {}).get('sc_blob_binds', 0), time.monotonic() + 15
+    then KWin puts Xwayland's picture on the display (a virgl texture), and so it does with a picture it draws itself. The core has a line for each change between
+    those and the game's own (Venus blobs): there may be none. A picture sent again, because something behind the game moves, is no copy."""
+    log, core, own, end = drive.RUN / 'gpud.log', drive.RUN / 'core-ring.log', lambda: (drive.gpu_stats() or {}).get('sc_blob_binds', 0), time.monotonic() + 15
     # until now the desktop's pictures may have been the direct ones. Each of the game's images is drawn once more when it comes first, while the display takes it.
     start = own()
     while own() < start + 20 and time.monotonic() < end:
         time.sleep(0.2)
-    after, first = log.stat().st_size, drive.gpu_stats()
+    after, core_after, first = log.stat().st_size, core.stat().st_size, drive.gpu_stats()
     time.sleep(3)
     last = drive.gpu_stats()
     drawn = re.findall(r'scanout path=composited reason=(\S+)', log.read_bytes()[after:].decode(errors='replace'))
+    others = re.findall(r'gpu sc bind kind=(?!blob)(\S+)', core.read_bytes()[core_after:].decode(errors='replace'))
     if not first or not last:
         return False, f'{way[1]}; no counts from the core'
     shown, own = (last[key] - first[key] for key in ('sc_frames', 'sc_blob_binds'))
-    return way[1].startswith('direct') and shown >= 10 and own == shown and not drawn, f"{way[1]}; of {shown} frames {own} were the game's own pictures" + (f', drawn anew: {drawn}' if drawn else '')
+    return way[1].startswith('direct') and own >= 10 and not others and not drawn, (
+        f"{way[1]}; {shown} frames showed {own} pictures of the game's own" + (f', and others: {others}' if others else ' and no other') + (f', drawn anew: {drawn}' if drawn else ''))
 
 
 def start(root, pieces, way_to_display):
