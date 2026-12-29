@@ -23,6 +23,7 @@
 #include "ps5_exit.h"
 #include "ps5_hostview.h"
 #include "ps5_mm_adapt.h"
+#include "dev_blk_maps.h"
 #include "lkl_keep.h"
 #include "lkl_kimports.h"
 #include "lkl_host.h"
@@ -356,6 +357,99 @@ int lkl_target_network_clock_set(const long long ts[2])
 volatile int *lkl_target_bfs_map_list(void)
 {
     return hb_text == 0 ? 0 : (volatile int *)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_DATA_BFS_MAP_LIMIT)) - 1;
+}
+
+/* The block maps of BFS files (dev_blk_maps.h; dev_blk_maps.inc keeps copies of them), through BFS's own lookup and store.  A map covers 16,384 blocks.  A file has two places
+ * for maps, but the second is for type 2, the upper level of files over 32 GiB (the inode loader sets the types: 10.60 0xb34aa6, 13.60 0xb3c502), so it holds one of these at
+ * a time.  The file is locked the way a read of it does it (vn_lock, shared), which also tells one that is gone; everything in BFS that changes a file's layout locks it for
+ * itself alone.  A disk file is reached through nullfs (/data), whose vnode names the one below it and shares its lock.  struct vnode: v_tag, v_op, v_data; struct null_node:
+ * the hash link, then the vnode below; the BFS inode: its vnode at 8, the lock of its maps (an sx lock that may be taken again) at 0x18. */
+#define BFS_MAP_BLOCKS 0x4000u
+#define BFS_MAP_TYPE 1
+#define BFS_INODE_VNODE 1               /* in words */
+#define BFS_INODE_MAP_LOCK 3
+#define LK_SHARED 0x200000
+struct bfs_vnode { const char *tag; void *op; void **data; };
+
+static int tag_is(const char *tag, const char *name)
+{
+    while (*tag == *name && *name != 0)
+        tag++, name++;
+    return *tag == *name;
+}
+
+/* The BFS inode behind a vnode, or NULL. */
+static void **bfs_inode(const struct bfs_vnode *vp)
+{
+    while (vp != 0 && tag_is(vp->tag, "null"))
+        vp = vp->data[2];
+    return vp != 0 && tag_is(vp->tag, "bfs") ? vp->data : 0;
+}
+
+static struct bfs_map *bfs_place(void **inode) { return (struct bfs_map *)(void *)((char *)inode + ps5_fw(PS5_FW_PS5_OFF_BFS_INODE_MAP)); }
+static void **bfs_place_inode(struct bfs_map *held) { return (void **)(void *)((char *)held - ps5_fw(PS5_FW_PS5_OFF_BFS_INODE_MAP)); }
+
+static void bfs_vnode_unlock(struct bfs_vnode *vp)
+{
+    struct { const void *desc; void *vp; int flags; } a = { (const void *)(unsigned long)(hb_text + ps5_fw(PS5_FW_HELPERS_VOP_UNLOCK_DESC)), vp, 0 };
+
+    (void)((int (*)(void *, void *))(unsigned long)(hb_text + ps5_fw(PS5_FW_HELPERS_VOP_UNLOCK)))(vp->op, &a);
+}
+
+/* A copy is only as safe as what dev_blk_maps.inc says about BFS, so it takes a firmware where that was read and where tests/ps5_bfs_maps_host.py ran. */
+static int bfs_maps_known(void)
+{
+    const unsigned int release = ps5_fw_has(PS5_FW_LOADER_PROFILE_FIRMWARE) ? (unsigned int)ps5_fw(PS5_FW_LOADER_PROFILE_FIRMWARE) >> 16 : 0;
+
+    return (release == 0x1060 || release == 0x1360) && ps5_fw_has(PS5_FW_PS5_FUNC_BFS_BLOCK_LOOKUP) && ps5_fw_has(PS5_FW_PS5_FUNC_BFS_MAP_STORE) &&
+           ps5_fw_has(PS5_FW_PS5_FUNC_VN_LOCK) && ps5_fw_has(PS5_FW_PS5_OFF_BFS_INODE_MAP);
+}
+
+void *lkl_target_bfs_file(void *fp)
+{
+    struct bfs_vnode *vp;
+
+    if (hb_text == 0 || !bfs_maps_known())
+        return 0;
+    vp = *(struct bfs_vnode **)((char *)fp + ps5_fw(PS5_FW_PS5_OFF_FILE_F_VNODE));
+    return bfs_inode(vp) != 0 ? vp : 0;
+}
+
+struct bfs_map *lkl_target_bfs_lock(void *file)
+{
+    struct bfs_map *held;
+    void **inode;
+
+    if (((int (*)(void *, int, const char *, int))(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_VN_LOCK)))(file, LK_SHARED, "bfsmap", 0) != 0)
+        return 0;
+    if ((inode = bfs_inode(file)) != 0) {
+        (void)((int (*)(void *, int, const char *, int))(unsigned long)(hb_text + ps5_fw(PS5_FW_KIMPORTS_SX_XLOCK_)))(&inode[BFS_INODE_MAP_LOCK], 0, "bfsmap", 0);
+        held = bfs_place(inode);
+        if (held->type == BFS_MAP_TYPE && (held->number == 0 || held->blocks == BFS_MAP_BLOCKS))
+            return held;
+        ((void (*)(void *, const char *, int))(unsigned long)(hb_text + ps5_fw(PS5_FW_KIMPORTS_SX_XUNLOCK_)))(&inode[BFS_INODE_MAP_LOCK], "bfsmap", 0);
+    }
+    bfs_vnode_unlock(file);
+    return 0;
+}
+
+void lkl_target_bfs_unlock(void *file, struct bfs_map *held)
+{
+    ((void (*)(void *, const char *, int))(unsigned long)(hb_text + ps5_fw(PS5_FW_KIMPORTS_SX_XUNLOCK_)))(&bfs_place_inode(held)[BFS_INODE_MAP_LOCK], "bfsmap", 0);
+    bfs_vnode_unlock(file);
+}
+
+void lkl_target_bfs_load(struct bfs_map *held, unsigned long long first)
+{
+    unsigned int number;
+
+    (void)((int (*)(void *, unsigned long long, unsigned int *, int *, int *))(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_BFS_BLOCK_LOOKUP)))(bfs_place_inode(held), first, &number, 0, 0);
+}
+
+void lkl_target_bfs_store(struct bfs_map *held, unsigned long long first, const unsigned int *number, int at)
+{
+    ((void (*)(void *, unsigned long long, unsigned long long, const void *, int, int, int))(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_BFS_MAP_STORE)))(
+        bfs_place_inode(held)[BFS_INODE_VNODE], first, BFS_MAP_BLOCKS, number, at, 0 /* the disk has it */, BFS_MAP_TYPE);
 }
 
 /* Domain 0's whole counter record for the trail (core/entry/trail.c), 0x88 bytes from the reserve word at +0x74: FreeBSD's per-domain vmmeter, where the wire, active, inactive and laundry counts sit

@@ -17902,6 +17902,24 @@
       ]
     },
     {
+      "id": "ps5.func.bfs_block_lookup",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb351a0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 380,
+          "symbol": "PS5_FW_PS5_FUNC_BFS_BLOCK_LOOKUP"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "int (inode, u64 block, int *number, int *, int *): where a block of a BFS file lies; loads the block map it needs, under the inode's map lock (inode + 0x18), which may be held already. 13.60: 0xb3cc60.",
+      "optional": "keeping the block maps of the disk files"
+    },
+    {
       "id": "ps5.func.bfs_fbc_sync",
       "kind": "func",
       "space": "text",
@@ -17922,6 +17940,24 @@
       "origin": "sony",
       "boot_variant": false,
       "notes": "Sony BFS int bfs_fbc_sync(fs|NULL): writes every dirty free-block-bitmap cache (bfs_sync 0xcaa20b, single-block write 0xc4b3f2); the core calls it after batch host writes (dev_blk_file.c). 13.60: 0x8a8040."
+    },
+    {
+      "id": "ps5.func.bfs_map_store",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb39110",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 380,
+          "symbol": "PS5_FW_PS5_FUNC_BFS_MAP_STORE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "void (void *vp, u64 first, u64 blocks, const void *map, int at, int dirty, int type): BFS takes a copy of a block map for the one of that type the file holds. Takes the inode's map lock, allocates with M_WAITOK.",
+      "optional": "keeping the block maps of the disk files"
     },
     {
       "id": "ps5.func.bridgenet_dofileread",
@@ -19565,6 +19601,24 @@
       ]
     },
     {
+      "id": "ps5.func.vn_lock",
+      "kind": "func",
+      "space": "text",
+      "value": "0x6ca6c0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 380,
+          "symbol": "PS5_FW_PS5_FUNC_VN_LOCK"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "int _vn_lock(vp, flags, file, line). 13.60: 0x6afb50.",
+      "optional": "keeping the block maps of the disk files"
+    },
+    {
       "id": "ps5.func.vn_vput_hostfs",
       "kind": "func",
       "space": "text",
@@ -19580,6 +19634,24 @@
       "origin": "fb",
       "boot_variant": false,
       "notes": "vput(vp), as sys_readlink drops the looked-up vnode.  13.60: 0x54a440."
+    },
+    {
+      "id": "ps5.off.bfs_inode_map",
+      "kind": "off",
+      "space": "none",
+      "value": "0x170",
+      "struct": "bfs_inode",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 380,
+          "symbol": "PS5_FW_PS5_OFF_BFS_INODE_MAP"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "The place in a BFS inode for its map of 16,384 blocks (struct bfs_map in core/dev/dev_blk_maps.h); the inode loader gives it type 1 and the next one type 2. 13.60: 0x190.",
+      "optional": "keeping the block maps of the disk files"
     },
     {
       "id": "ps5.off.bt_list_record.flags",

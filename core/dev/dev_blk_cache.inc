@@ -5,7 +5,7 @@
  *  - the block cache: 64 KiB blocks of the part files, hashed, least recently used.  Sub-block reads are served from it (one host read of the whole block, which costs what
  *    4 KiB costs), a second read of a block that is being read waits for the first, partial writes assemble in it, and no payload is copied under its lock.
  *  - the gate: every host call of the disk takes a ticket first.  At most BLKC_READ_BLOCKS 64 KiB blocks of reads are in flight (read-backs, error probes and the blocks
- *    Sony reads ahead included), at most BLKC_WRITE_BLOCKS blocks of writes and fsyncs, and at most one call that loads a block map Sony does not hold.  A call still
+ *    Sony reads ahead included), at most BLKC_WRITE_BLOCKS blocks of writes and fsyncs, and at most BLKC_MAP_LOADS calls that load a block map Sony does not hold.  A call still
  *    running after BLKC_AGE_NS gives its share back (at most BLKC_SLOW_CALLS of them at once), so a few stuck calls never stop the rest.  innerhostfs has a gate of its
  *    own (lkl_blk_gate.h).
  *
@@ -15,6 +15,7 @@
 
 #ifdef LKL_DEV_TEST
 unsigned dev_blk_file_test_cache_blocks;        /* host tests: the cache's size (0 = as shipped) */
+unsigned dev_blk_file_test_maps_bytes;          /* host tests: the most the copies of block maps take (0 = as shipped) */
 #endif
 
 /* Per disk.  Linux keeps what is read again; this holds the blocks that requests in flight share: 64 of them, of which the disk's eight writing calls pin at most 32
@@ -242,19 +243,26 @@ blkc_cache_fini(struct blkc_cache *k)
 #define BLKC_AGE_NS 50000000ull
 #define BLKC_AGE_MS 50u
 #define BLKC_SLOW_CALLS 8u              /* calls that may have given their share back at once */
-#define BLKC_MAP_SHIFT 30u              /* BFS keeps two block maps per file, each covering 1 GiB; a call outside them loads one through a single buffer of the whole volume */
+#define BLKC_MAP_SHIFT 30u              /* BFS keeps one block map per file, covering 1 GiB; a call outside it loads another through a single buffer of the whole volume */
+#define BLKC_MAP_LOADS 2u               /* calls of a gate that load a map: the second waits for that buffer in BFS, and has it the moment the first is done with it */
 #define BLKC_BLOCK_PAGES 4u             /* the host's pages in a block */
-#define BLKC_MAP_ROOM 16u               /* free places in Sony's list of files with maps while loads of different gates run at once: more than the gates (disks, innerhostfs) */
+#define BLKC_MAP_ROOM 16u               /* free places in Sony's list of files with maps while loads run at once: more than those of all gates (disks, innerhostfs) */
 #define BLKC_PASS_LIMIT 16u             /* urgent reads that may overtake one other waiter */
+
+static u32
+blkc_map_shift(void)
+{
+#if LKL_CORE_TEST
+    return (u32)lkl_core_user_option("blk_bfs_map_shift", BLKC_MAP_SHIFT);      /* the disk model's windows */
+#else
+    return BLKC_MAP_SHIFT;
+#endif
+}
 
 static u32
 blkc_window(u64 off)
 {
-#if LKL_CORE_TEST
-    return (u32)(off >> lkl_core_user_option("blk_bfs_map_shift", BLKC_MAP_SHIFT)) + 1;     /* the disk model's windows */
-#else
-    return (u32)(off >> BLKC_MAP_SHIFT) + 1;
-#endif
+    return (u32)(off >> blkc_map_shift()) + 1;
 }
 
 #if !LKL_TARGET_HOST_D0
@@ -274,7 +282,7 @@ struct blkc_ticket {
     u32 granted;
     u8 write;
     u8 urgent, passed;                  /* urgent: 1 = the guest waits for it, 2 = one of its realtime threads does */
-    u8 miss;                            /* holds the gate's map slot */
+    u8 miss;                            /* loads a map: one of the gate's BLKC_MAP_LOADS */
     u8 turn;                            /* holds blkc_map_turn */
     u8 map;                             /* a write's map load (no blocks) */
     u8 aged;                            /* ran past BLKC_AGE_NS: its share is given back */
@@ -313,22 +321,6 @@ blkc_uncharge(const struct blkc_ticket *t)
         g->blocks -= t->cost;
     g->maps -= t->miss;
     (void)__atomic_fetch_sub(&blkc_charged, t->cost, __ATOMIC_SEQ_CST);
-}
-
-static int
-blkc_mapped(const struct file_part *p, u32 win)
-{
-    return p->win[0] == win || p->win[1] == win;
-}
-
-/* Sony holds the maps of the last two windows of a file, however they got there. */
-static void
-blkc_map_loaded(struct file_part *p, u32 win)
-{
-    if (p->win[0] == win)
-        return;
-    p->win[1] = p->win[0];
-    p->win[0] = win;
 }
 
 /* Too few free pages above the host's reserve for a full budget of this gate and what the others have in flight: a new call would sleep in Sony's vm_wait until far more
@@ -393,7 +385,7 @@ blkc_start(struct blkc_ticket *t, u64 now)
 }
 
 /* Under g->lock: age the running calls, then grant what fits, in queue order.  Writes: the first that does not fit holds back the others.  Reads: a read
- * whose file is being written or synced (Sony's file lock), or whose file loads a map, or that needs the busy map slot, is stepped over (g->bfs); the first read that does not fit
+ * whose file is being written or synced (Sony's file lock), or whose file loads a map, or that needs a map while BLKC_MAP_LOADS calls load one, is stepped over (g->bfs); the first read that does not fit
  * the block budget holds back the ones behind it, except, up to BLKC_PASS_LIMIT times, urgent one-block reads.  A realtime thread's read (the
  * scheduler lets BLK_READ_MISS_RT of a disk in) does not wait for the budget.  The words to wake go to wake[]; returns their number. */
 static u32
@@ -426,16 +418,16 @@ blkc_grant(struct blkc_gate *g, u32 **wake, u32 max)
         __atomic_store_n(&t->granted, 1, __ATOMIC_RELEASE);
     }
     for (pp = &g->rq; (t = *pp) != NULL && n < max;) {
-        int miss = g->bfs && (t->part == NULL || !blkc_mapped(t->part, t->win));
+        int miss = g->bfs && (t->part == NULL || t->part->win != t->win);
         int busy = g->bfs && t->part != NULL && (t->part->loading || (!t->map && t->part->wbusy != 0 && now - t->t0 < BLKC_AGE_NS));
         int fits;
 
 #ifdef LKL_DEV_TEST
         if (dev_blk_file_test_no_cap)
             busy = 0;
-        if (busy || (miss && g->maps != 0 && !dev_blk_file_test_no_cap)) {
+        if (busy || (miss && g->maps >= BLKC_MAP_LOADS && !dev_blk_file_test_no_cap)) {
 #else
-        if (busy || (miss && g->maps != 0)) {
+        if (busy || (miss && g->maps >= BLKC_MAP_LOADS)) {
 #endif
             pp = &t->next;
             continue;
@@ -457,6 +449,43 @@ blkc_grant(struct blkc_gate *g, u32 **wake, u32 max)
         __atomic_store_n(&t->granted, 1, __ATOMIC_RELEASE);
     }
     return n;
+}
+
+__attribute__((weak)) unsigned long lkl_host_devbuf_left(void) { return 0; }    /* host_mem.c */
+#define BLKC_MAP_BLOCKS (1u << (blkc_map_shift() - 16))
+#include "dev_blk_maps.inc"
+
+/* The files are open.  Without memory for copies BFS loads its maps as before. */
+static void
+blkc_maps_init(struct file_ctx *c)
+{
+    struct blkc_maps *m = &c->copies;
+
+    m->nmap = 0;
+    for (u32 i = 0; i < c->nparts; i++)
+        if (c->part[i].maps.bfs != NULL && blkc_window(c->part[i].size - 1) > 1)
+            m->nmap += blkc_window(c->part[i].size - 1);
+    if (m->nmap == 0)
+        return;
+    m->map = dev_blk_alloc((unsigned long)m->nmap * sizeof(*m->map));
+    m->scratch = dev_blk_alloc(4ul * BLKC_MAP_BLOCKS);
+    if (m->map == NULL || m->scratch == NULL)
+        return;
+    m->lock = c->gate.lock;
+    c->gate.copies = m;
+    for (u32 i = 0, at = 0; i < c->nparts; i++)
+        if (c->part[i].maps.bfs != NULL && blkc_window(c->part[i].size - 1) > 1) {
+            c->part[i].maps.map = &m->map[at];
+            at += c->part[i].maps.n = blkc_window(c->part[i].size - 1);
+        }
+}
+
+static void
+blkc_maps_fini(struct blkc_maps *m)
+{
+    dev_blk_free(m->map);
+    dev_blk_free(m->scratch);
+    dev_blk_free(m->chunk);
 }
 
 #define BLKC_WAKE_BATCH 8u
@@ -508,8 +537,19 @@ blkc_wait_grant(struct blkc_ticket *t)
             blkc_unlock_grant(g);
         }
     }
-    if (t->miss)
+    if (t->miss) {
         blkc_map_turn_take(t);
+        if (t->part != NULL && t->part->maps.map != NULL && blkc_map_switch(g->copies, &t->part->maps, t->win - 1)) {   /* this call is one like any other now */
+            blkc_map_turn_put(t);
+            lkl_host_hlock_lock(g->lock);
+            if (!t->aged)
+                g->maps--;
+            t->miss = 0;
+            t->part->loading = 0;
+            t->part->win = t->win;
+            blkc_unlock_grant(g);
+        }
+    }
 }
 
 static void
@@ -546,7 +586,7 @@ blkc_read_begin(struct blkc_ticket *t, struct blkc_gate *g, struct file_part *p,
     blkc_wait_grant(t);
 }
 
-/* A write call loads the block map of what it writes, too: it takes the map slot when Sony does not hold the map. */
+/* A write call loads the block map of what it writes, too: it counts as a map load when Sony does not hold the map. */
 static void
 blkc_map_begin(struct blkc_ticket *t, struct blkc_gate *g, struct file_part *p, u64 off)
 {
@@ -640,10 +680,9 @@ blkc_end(struct blkc_ticket *t)
         g->slow--;
     else
         blkc_uncharge(t);
-    if (t->part != NULL && !t->write) {
-        if (t->miss)
-            t->part->loading = 0;
-        blkc_map_loaded(t->part, t->win);
+    if (t->part != NULL && t->miss) {
+        t->part->loading = 0;
+        t->part->win = t->win;
     }
     t->granted = 0;
     blkc_unlock_grant(g);
